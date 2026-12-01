@@ -25,10 +25,10 @@ If a sub-agent's output fails your check twice, rerun that step one tier up (Hai
 
 ## Steps
 
-0. **Branch.** Your worktree starts from the orchestrator's commit, which may be out of date. Run `git fetch origin`, then `git switch -c feat/<n>-<slug> origin/main`. Push your branch at the end of every step.
+0. **Branch.** Your worktree starts from the orchestrator's commit, which may be out of date. Run `git fetch origin`. If a branch `origin/feat/<n>-*` already exists, you're a replacement: follow Resuming instead. Otherwise run `git switch --no-track -c feat/<n>-<slug> origin/main` and push with `git push -u origin HEAD`. Push at the end of every step.
 1. **Understand.** Read the issue and the decisions it links to, then restate its acceptance criteria. If anything is ambiguous, go to "Needing the human".
-2. **Plan.** Use a sub-agent; for a Size S issue, plan it yourself. Cover the files and modules touched, the tests to write first, and the risks. Use the `codebase-design` skill when adding or reshaping a module. Check that the plan covers every criterion and stays inside the issue's Scope.
-3. **Attack the plan.** Skip this for Size S. Give a fresh sub-agent the issue and the plan, but not your opinion. It looks for:
+2. **Plan** with a sub-agent. Cover the files and modules touched, the tests to write first, and the risks. Use the `codebase-design` skill when adding or reshaping a module. Check that the plan covers every criterion and stays inside the issue's Scope.
+3. **Attack the plan.** Give a fresh sub-agent the issue and the plan, but not your opinion. It looks for:
    - missed criteria
    - conflicts with the rules, the glossary or the ADRs
    - Pi 3 performance risk (draw calls, pixels, per-frame allocation)
@@ -43,13 +43,13 @@ If a sub-agent's output fails your check twice, rerun that step one tier up (Hai
    - Take screenshots of visual changes in headless Chromium, as CI artifacts or under the PR's Evidence.
 6. **Review.** Run `mattpocock-skills:code-review` against `origin/main` yourself; it starts its own reviewers. Check each finding, fix the confirmed ones, and note any you skip, with the reason.
 7. **Open the PR** with the `pr` skill (Summary, Evidence, Merge Danger). Include `Closes #<n>`, and a "Glossary proposals" section for any new names.
-8. **Report** to the orchestrator in one line: `pr-open | needs-info | failed: PR <url>, head <sha>, local checks <pass|fail>, models <step: model, ...>`.
+8. **Report** to the orchestrator. First line: `pr-open | needs-info | failed`, local checks `pass | fail`, and the models used per step. Last line: `PR <url>, head <SHA>, checks and reviews <state>`.
 
 ## Resuming
 
 If you were started to resume an issue:
 
-1. Check out its branch.
+1. Run `git fetch origin`, then `git switch --detach origin/feat/<n>-<slug>`. Another worktree may still hold the branch, so work detached, and push with `git push origin HEAD:feat/<n>-<slug>`. Never force-push.
 2. Read every comment and check result since the last push.
 3. Deal with each one: fix it and push, or reply with your reasoning. Start every reply with `[agent #<n>]`. Resolve only threads an agent opened.
 4. Report as in step 8.

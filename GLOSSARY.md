@@ -7,7 +7,7 @@ A browser game where motorbike riders race through a city, seen from a drone cam
 ### Race
 
 **Race**:
-One run of the Route by every Rider, from the Countdown to the Results. A session is one Race.
+One run of the Route by every Rider, from the end of the Countdown until the Player finishes or is Busted. A session is one Race.
 _Avoid_: Run, round, level, match
 
 **Route**:
@@ -26,7 +26,7 @@ _Avoid_: Goal, end
 The 3-2-1 before a Race begins, while Riders wait at the Start.
 
 **Position**:
-A Rider's place in the Race order, such as 3rd of 8: by finishing order once finished, otherwise by distance along the Route.
+The Player's or a Rival's place in the Race order, such as 3rd of 8: by finishing order once finished, otherwise by distance along the Route.
 _Avoid_: Rank, place
 
 **Results**:

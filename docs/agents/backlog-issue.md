@@ -10,8 +10,8 @@ v1 implementation issues are written from the decisions on the [wayfinder map](h
 - **Where issues live.** Every issue is a sub-issue of the "v1 build" tracking issue and carries the `v1` label. Never file one under the wayfinder map.
 - **Dependencies.** Use native blocking dependencies. Issues that touch the same shared files are chained, not run in parallel. Issues that wire modules into the race loop form a serial chain.
 - **Humans.** Pi checkpoints, repo settings and playtests are `ready-for-human`, and they block the work that depends on them.
-- **Foundation first.** The first issues form a chain, each blocked by the one before: walking skeleton, repo settings, core contracts, performance gate, Pi checkpoint 1. Every other issue is blocked by that chain. [Write and publish the foundation backlog](https://github.com/chethan123/HorseRiding/issues/18) defines the details.
-- **Pi checkpoints.** A `ready-for-human` issue to run the bench on the Pi (numbers posted as a comment) and re-check the feel. One comes after each milestone: the first rendered road, a full Race with 8 Riders and Traffic, sound, and before v1 is called done.
+- **Foundation first.** The first issues form a chain, each blocked by the one before: scaffold and CI (no game code), repo settings, core contracts, walking skeleton on those contracts, performance gate, Pi checkpoint 1. Every other issue is blocked by that chain. [Write and publish the foundation backlog](https://github.com/chethan123/HorseRiding/issues/18) defines the details.
+- **Pi checkpoints.** A `ready-for-human` issue to run the bench on the Pi (numbers posted as a comment) and re-check the feel. One comes after each milestone: the first rendered road, a full Race with 8 Riders and Traffic, sound, and before v1 is called done. A checkpoint closes only on PASS by the Pi measurement's pass line. On MARGINAL or FAIL it stays open, and the user files `needs-triage` issues that block the next batch.
 
 ## Template
 
@@ -28,7 +28,7 @@ One sentence in glossary terms: what is true after this merges.
 
 ## Verify
 Must pass: <the check command from AGENTS.md> (plus the performance gate if rendering, simulation or assets change)
-Evidence in the PR: none | screenshot of <scene> | performance numbers vs main
+Evidence in the PR: none | screenshot of <scene> | performance-gate counts vs the budget
 
 ## Scope
 Owns (may create or change): <paths or modules>

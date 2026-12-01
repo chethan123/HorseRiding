@@ -22,8 +22,12 @@ Never claim, edit or resolve `wayfinder:*` issues.
 ## At the start of every session
 
 1. Confirm the "v1 build" tracking issue exists. If `main` has no CI check named `ci`, run only foundation issues, one at a time.
-2. Adopt work already in flight. For each `v1` issue that's assigned, and each open `feat/*` PR, either start an owner to resume it from its branch, or unassign it with a comment saying why.
-3. Link and watch every open owner PR (`watch_pull_request`, `until: merged`).
+2. Clean up: list your scheduled tasks and delete leftovers from earlier sessions.
+3. Adopt work already in flight. For each `v1` issue that's assigned, and each open `feat/*` PR, do one of:
+   - leave it and watch it, if it's waiting on the user (`human-merge`, `needs-info`, a draft PR) or on the quiet period;
+   - start an owner to resume it (text below);
+   - unassign it, with a comment saying why.
+4. Link and watch every open owner PR (`watch_pull_request`, `until: merged`).
 
 ## Picking up work
 
@@ -37,7 +41,9 @@ Concurrency:
 ## Starting a task owner
 
 1. Claim the issue: `gh issue edit <n> --add-assignee @me`.
-2. Start the owner with `delegate_task`: model Opus, effort high, `isolation: worktree`, async. The whole task text is: "You are the task owner for issue #<n>. Follow `docs/agents/task-owner.md`. You may start your own sub-agents."
+2. Start the owner with `delegate_task`: model Opus, effort high, `isolation: worktree`, async. The whole task text is one of:
+   - new: "You are the task owner for issue #<n>. Follow `docs/agents/task-owner.md`. You may start your own sub-agents."
+   - resume: "You are resuming issue #<n> on branch `feat/<n>-<slug>`, PR <url>. Follow the Resuming section of `docs/agents/task-owner.md`. You may start your own sub-agents."
 3. Log which model you chose for each agent you start, and why.
 
 ## When an owner reports
@@ -46,27 +52,33 @@ Check, don't trust. Confirm on GitHub that the PR exists, what its head SHA is, 
 
 - **pr-open**: link and watch the PR, then apply the merge rule.
 - **needs-info**: confirm the issue now has `needs-info` instead of `ready-for-agent`, with the question posted; move on.
-- **failed**: read why. Restart once with a fresh owner (one replacement per issue), or mark the issue `needs-info`.
+- **failed**: read why. `task_cancel` the old owner if it's still running, then restart once with a fresh owner using the resume text (one replacement per issue), or mark the issue `needs-info`.
 
 ## Watching and merging
 
 The PR watch wakes you on failed checks, passed checks, new comments or reviews, and conflicts, but never on silence. So:
 
-- When a PR's checks go green, schedule a one-off wake-up 31 minutes later: `schedule_task`, `type: once`, bound to this thread.
+- When checks first go green for a diff, schedule a one-off wake-up 31 minutes later: `schedule_task`, `type: once`, bound to this thread. Don't reschedule after a clean update from `main`.
 - On any wake, re-read the PR from GitHub and apply the merge rule. If it holds, merge with `pull_request_merge`, using `method: squash` and `expectedHeadSha` set to the head you checked. Then confirm the issue closed, remove the worktree, and delete the local branch.
-- If there's a new human comment or a failing check, start an owner to resume the issue on its branch.
-- After each merge, re-check the queue (a merge unblocks issues), and bring other open owner PRs up to date with `main`.
+- If there's a new human comment or a failing check, start an owner to resume the issue on its branch, using the resume text.
+- After each merge, re-check the queue (a merge unblocks issues), and bring other open owner PRs up to date with `main` (`gh pr update-branch <n>`). On a conflict, resume an owner to fix it.
 
 ## Merge rule
 
 This is a draft; `docs/agents/merge-policy.md` replaces it once the delivery pipeline ticket closes. Merge only when all of these hold:
 
-- The PR's branch is `feat/<n>-…` and its body says `Closes #<n>`. Issue #<n> is labelled `v1` and `ready-for-agent`, was assigned in this run, and isn't `human-merge`.
+- The PR's branch is `feat/<n>-…` and its body says `Closes #<n>`. Issue #<n> is labelled `v1` and `ready-for-agent`, is assigned, was claimed or adopted by this session, and isn't `human-merge`.
 - A check named `ci` exists on the head SHA, and every check on that SHA succeeded. **Zero checks means don't merge.**
 - The branch contains the current `origin/main`.
 - The diff touches none of: `.github/`, `package.json`, the lockfile, TypeScript, lint or test config, the performance budget file, `AGENTS.md`, `docs/`, `GLOSSARY.md`. If it does, add `human-merge`, tell the user, and leave it.
-- At least 30 minutes have passed since the latest of these: the checks going green on this head, the last human comment, and the last push that changed the diff. Cleanly merging `origin/main` in doesn't restart the clock.
-- There's no `do-not-merge`, `needs-info`, `ready-for-human` or `human-merge` label, and no human comment without an agent reply.
+- At least 30 minutes have passed since the latest of these:
+  - the first time checks went green for the current diff against `main`
+  - the last human comment or review
+  - the last agent reply to a human
+  - the last push that changed the diff
+
+  A head that only merges `origin/main` in cleanly keeps the earlier time: once its checks pass, it can merge with no new wait.
+- There's no `do-not-merge`, `needs-info`, `ready-for-human` or `human-merge` label. No review requests changes, no human comment is without an agent reply, and no thread the human opened is unresolved.
 
 ## Comments: who's who
 
@@ -81,6 +93,7 @@ Every agent comment starts with `[agent #<n>]`. A comment from `chethan123` with
   - the only unblocked work is `ready-for-human`.
 - Allow at most four attempts per step, and one replacement owner per issue.
 - Work an owner finds beyond its issue is filed as `needs-triage`, never `ready-for-agent`.
+- When you stop, delete your scheduled tasks and unwatch the PRs you're not leaving for the user.
 
 ## Reporting to the user
 
