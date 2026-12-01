@@ -7,6 +7,8 @@ How the engineering skills should consume this repo's domain documentation when 
 - **`GLOSSARY.md`** at the repo root, or
 - **`GLOSSARY-MAP.md`** at the repo root if it exists: it points at one `GLOSSARY.md` per context. Read each one relevant to the topic.
 - **`docs/adr/`**: read ADRs that touch the area you're about to work in. In multi-context repos, also check `src/<context>/docs/adr/` for context-scoped decisions.
+- **`docs/design/`**: the agreed game rules (`v1-game-rules.md`), with stable rule IDs and the tuning values. Cite rule IDs; never infer a rule the file lists as open.
+- **The wayfinder map (issue #3)**: its "Decisions so far" links every closed decision ticket. A decision that changes a rule, the glossary or an ADR is on `main` before its ticket closes.
 
 If any of these files don't exist, **proceed silently**. Don't flag their absence; don't suggest creating them upfront. The `/domain-modeling` skill (reached via `/grill-with-docs` and `/improve-codebase-architecture`) creates them lazily when terms or decisions actually get resolved.
 
