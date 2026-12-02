@@ -1426,7 +1426,7 @@ def cmd_run(args):
     query = merge_query("bench=1", best.get("query"), args.query)
     races = int(dict(urllib.parse.parse_qsl(query)).get("races", "1") or 1)
     per_race = float(dict(urllib.parse.parse_qsl(query)).get("dur", BENCH_SECONDS))
-    timeout = args.timeout or int(races * per_race + 150)
+    timeout = args.timeout or int(races * per_race * 1.5 + 150)  # slow frames can stretch a run
     return start(args, "bench", "done", query, flags=best.get("flags", []) + (args.flag or []),
                  criterion=args.criterion, gc=args.gc, timeout=timeout, races=races,
                  bestFrom=best.get("name"))

@@ -8,11 +8,32 @@
 
   Run: open this file in a browser (double-click, or copy it to the Pi). No server, no build.
 
-  URL params for Pi testing (append to the file URL, e.g. race-feel.html?w=320&traffic=8):
-    w=480        internal render width (height = w*9/16). Try 400 or 320 if fps is low; 640 if there's headroom.
-    lite=1       drop windows, trees, lamps, skyline and road banding
-    rivals=7     number of Rivals (0-15)
-    traffic=16   number of Traffic vehicles
+  It is also the Pi benchmark. With bench=1 the autopilot rides a fixed script and the page reports
+  what it measured. prototype/bench/hrbench.py drives it on the Pi; the contract between the two is
+  prototype/bench/bench-interface.md.
+
+  URL settings (append to the file URL, e.g. race-feel.html?w=320&traffic=8):
+    bench=1        the bench: the autopilot rides a fixed, seeded 180-second script (the start pack, a
+                   mid-race stretch, then a Chase with 4 Cops alongside), then the page shows its
+                   measurements as one block of JSON
+    races=N        bench: N Races back to back through Retry, reading the JS heap after each
+    loop=1         bench: repeat the Race without ending, for warm-ups
+    keys=1         key test: shows every key held, to check combinations such as up + left + X
+    autostart=1    play: start the Race without pressing Enter, with the autopilot riding (for dry runs)
+    w=480          internal render width (height = w*9/16), 240 to 960
+    lite=1         drop building windows and shopfronts, trees, lamps, skyline and road banding
+    windows=1, trees=1, lamps=1, skyline=1, banding=1   (or =0) one feature at a time; these override lite
+    hud=0          no HUD
+    shadows=0      no shadows under riders, cars and trees
+    far=1500       draw distance in world units, 300 to 4000
+    fps=30         draw on every second display refresh (the bench's default); fps=60 draws on every
+                   refresh (play's default)
+    step=fixed     simulate in fixed steps, 60 a second (the bench's default); step=var steps by the
+                   frame time (play's default)
+    latency=interactive   the AudioContext latencyHint: interactive (the default) or playback
+    rivals=7       number of Rivals (0-15)
+    traffic=16     number of Traffic vehicles (0-40)
+    dur=180        bench: the script's length in seconds. For tests only: shorter runs aren't comparable.
 -->
 <html lang="en">
 <head>
@@ -22,23 +43,63 @@
 <style>
   html,body{margin:0;height:100%;background:#000;overflow:hidden}
   canvas{position:absolute;image-rendering:pixelated;image-rendering:crisp-edges}
+  #panel{position:absolute;inset:0;display:none;overflow:auto;padding:16px 20px;box-sizing:border-box;background:#000;color:#ddd;font:14px/1.45 monospace}
+  #panel h1{margin:0 0 6px;font-size:22px;color:#ffe030}
+  #panel p{margin:0 0 12px;color:#aaa}
+  #panel pre{margin:0;white-space:pre-wrap;word-break:break-word;-webkit-user-select:all;user-select:all}
+  #panel .big{margin:24px 0;font-size:30px;line-height:1.5;color:#fff}
+  #panel .err{color:#f77}
 </style>
 </head>
 <body>
 <canvas id="c"></canvas>
+<div id="panel"></div>
+<script>
+"use strict";
+// The bench interface (prototype/bench/bench-interface.md). It's set up before the game, so the
+// runner also hears about errors in the game's own set-up.
+window.__bench = { mode: null, readyAt: null, startedAt: null, endedAt: null, progress: null, done: false, error: null, result: null };
+function benchError(what) {
+  if (!window.__bench.error) window.__bench.error = String(what).slice(0, 600);
+}
+addEventListener('error', ev => benchError((ev.message || 'error') + (ev.lineno ? ' (line ' + ev.lineno + ')' : '')));
+addEventListener('unhandledrejection', ev => benchError('unhandled rejection: ' + ((ev.reason && ev.reason.message) || ev.reason)));
+</script>
 <script>
 "use strict";
 
-// ---------------------------------------------------------------- params
+// ---------------------------------------------------------------- settings
 const Q = new URLSearchParams(location.search);
+const BENCH = Q.get('bench') === '1';
+const KEYTEST = !BENCH && Q.get('keys') === '1';
+const MODE = BENCH ? 'bench' : KEYTEST ? 'keys' : 'play';
+const AUTOSTART = !BENCH && !KEYTEST && Q.get('autostart') === '1';
+const AUTO = BENCH || AUTOSTART; // the autopilot rides the Player's bike
+const LOOP = BENCH && Q.get('loop') === '1';
+const RACES = BENCH ? Math.max(1, Math.min(20, Math.floor(+Q.get('races') || 1))) : 1;
+const DUR = Math.max(5, Math.min(600, +Q.get('dur') || 180)); // the bench script's length, s
 const W = Math.max(240, Math.min(960, +Q.get('w') || 480)) | 0;
 const H = Math.round(W * 9 / 16);
-const N_RIVALS = Math.max(0, Math.min(15, Q.has('rivals') ? +Q.get('rivals') : 7));
-const N_TRAFFIC = Math.max(0, Math.min(40, Q.has('traffic') ? +Q.get('traffic') : 16));
-const SHADOWS = Q.get('shadows') !== '0';
+const N_RIVALS = Math.max(0, Math.min(15, Q.has('rivals') ? Math.floor(+Q.get('rivals')) || 0 : 7));
+const N_TRAFFIC = Math.max(0, Math.min(40, Q.has('traffic') ? Math.floor(+Q.get('traffic')) || 0 : 16));
+const LITE = Q.get('lite') === '1';
+function toggle(name, dflt) { return Q.has(name) ? Q.get(name) !== '0' : dflt; } // a toggle in the URL overrides lite
+const WINDOWS = toggle('windows', !LITE), TREES = toggle('trees', !LITE), LAMPS = toggle('lamps', !LITE);
+const SKYLINE_ON = toggle('skyline', !LITE), BANDING = toggle('banding', !LITE);
+const HUD = toggle('hud', true), SHADOWS = toggle('shadows', true);
+const FAR = Math.max(300, Math.min(4000, +Q.get('far') || 1500));
+const FPS30 = (Q.has('fps') ? +Q.get('fps') : BENCH ? 30 : 60) === 30;
+const FIXED = (Q.get('step') || (BENCH ? 'fixed' : 'var')) === 'fixed';
+const LATENCY = Q.get('latency') === 'playback' ? 'playback' : 'interactive';
+const SIM_HZ = 60, SIM_DT = 1 / SIM_HZ, SIM_MS = 1000 / SIM_HZ, MAX_STEPS = 15; // keeps up with frames as slow as 250 ms
 const UI = W / 480; // HUD scale
+const SETTINGS = {
+  w: W, h: H, lite: LITE, windows: WINDOWS, trees: TREES, lamps: LAMPS, skyline: SKYLINE_ON, banding: BANDING, hud: HUD,
+  shadows: SHADOWS, far: FAR, fps: FPS30 ? 30 : 'every refresh', step: FIXED ? 'fixed' : 'var', simHz: FIXED ? SIM_HZ : null,
+  latency: LATENCY, rivals: N_RIVALS, traffic: N_TRAFFIC, races: RACES, loop: LOOP, dur: BENCH ? DUR : null, autopilot: AUTO,
+};
 
-const cv = document.getElementById('c');
+const cv = document.getElementById('c'), panel = document.getElementById('panel');
 cv.width = W; cv.height = H;
 const ctx = cv.getContext('2d', { alpha: false });
 function fit() {
@@ -54,15 +115,23 @@ const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
 function angDiff(a, b) { let d = (a - b) % TAU; if (d > Math.PI) d -= TAU; else if (d < -Math.PI) d += TAU; return d; }
 let seed = 1234567;
 function rnd() { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 4294967296; }
+let fxSeed = 99; // screen shake only, so it never changes the simulation's random numbers
+function fxRnd() { fxSeed = (fxSeed * 1664525 + 1013904223) >>> 0; return fxSeed / 4294967296; }
 
 // ---------------------------------------------------------------- Route
 const ROAD_HALF = 56, WALK = 14, EDGE = ROAD_HALF + WALK, STEP = 6;
-const ROUTE_CMDS = [
+const ROUTE_PART = [
   ['S', 700], ['R', 90, 260], ['S', 700], ['L', 90, 240], ['S', 650], ['L', 45, 320], ['S', 500],
   ['R', 45, 320], ['S', 800], ['R', 90, 220], ['S', 600], ['L', 90, 260], ['S', 900], ['L', 60, 380],
   ['R', 60, 380], ['S', 650], ['R', 90, 240], ['S', 700], ['L', 90, 240], ['S', 600], ['L', 90, 260],
   ['S', 800], ['R', 30, 500], ['S', 600], ['R', 90, 260], ['S', 1100],
 ];
+const MIRRORED = ROUTE_PART.map(c => c[0] === 'S' ? c : [c[0] === 'R' ? 'L' : 'R', c[1], c[2]]);
+// The part, its mirror image, the part again and a tail: about 46,000 units of road that never comes
+// back within 570 units of itself. The Finish is 36,000 units from the Start, about 3 minutes' riding
+// (rule RACE-3); the road goes on past it, so the bench, which ends on time, never runs out of Route.
+const ROUTE_CMDS = [...ROUTE_PART, ...MIRRORED, ...ROUTE_PART,
+  ['S', 700], ['L', 90, 260], ['S', 700], ['R', 90, 240], ['S', 650], ['R', 45, 320], ['S', 1100]];
 const RXa = [], RYa = [], RAa = [], JUNC = [];
 (function buildRoute() {
   let x = 0, y = 0, a = -Math.PI / 2;
@@ -80,8 +149,10 @@ const RXa = [], RYa = [], RAa = [], JUNC = [];
 })();
 const RX = Float64Array.from(RXa), RY = Float64Array.from(RYa), RA = Float64Array.from(RAa);
 const RN = RX.length, ROUTE_LEN = (RN - 1) * STEP;
-const START_S = 420, FINISH_S = ROUTE_LEN - 350;
+const START_S = 420, FINISH_S = START_S + 36000;
 JUNC.splice(0, JUNC.length, ...JUNC.filter(j => j.s > START_S + 300 && j.s < FINISH_S - 200));
+const JBAR = []; // the barriers across each side street, made once so drawing them makes no garbage
+for (const j of JUNC) JBAR.push({ s: j.s, sd: -1 }, { s: j.s, sd: 1 });
 
 function routePos(s, lat, out) {
   let f = s / STEP; if (f < 0) f = 0; if (f > RN - 1.001) f = RN - 1.001;
@@ -89,25 +160,7 @@ function routePos(s, lat, out) {
   const x = RX[i] + (RX[i + 1] - RX[i]) * t, y = RY[i] + (RY[i + 1] - RY[i]) * t;
   out.x = x - Math.sin(a) * lat; out.y = y + Math.cos(a) * lat; out.a = a; return out;
 }
-const TMP = { x: 0, y: 0, a: 0 }, TMP2 = { x: 0, y: 0, a: 0 };
-function offsetLine(lat) {
-  const X = new Float64Array(RN), Y = new Float64Array(RN);
-  for (let i = 0; i < RN; i++) { X[i] = RX[i] - Math.sin(RA[i]) * lat; Y[i] = RY[i] + Math.cos(RA[i]) * lat; }
-  return [X, Y];
-}
-const [ELx, ELy] = offsetLine(-EDGE), [ERx, ERy] = offsetLine(EDGE);
-const [ALx, ALy] = offsetLine(-ROAD_HALF), [ARx, ARy] = offsetLine(ROAD_HALF);
-const [L1x, L1y] = offsetLine(-28), [L2x, L2y] = offsetLine(28);
-
-// chunks for culling
-const CH = 12, CHUNKS = [];
-for (let i = 0; i < RN - 1; i += CH) {
-  const j = Math.min(RN - 1, i + CH); let cx = 0, cy = 0;
-  for (let k = i; k <= j; k++) { cx += RX[k]; cy += RY[k]; }
-  cx /= (j - i + 1); cy /= (j - i + 1); let r = 0;
-  for (let k = i; k <= j; k++) r = Math.max(r, Math.hypot(RX[k] - cx, RY[k] - cy));
-  CHUNKS.push({ i, j, cx, cy, r: r + EDGE + 150 });
-}
+const TMP = { x: 0, y: 0, a: 0 };
 
 // route-sample grid (for building placement)
 const GC = 128, RGRID = new Map();
@@ -124,6 +177,7 @@ function minRouteDist(x, y) {
 // ---------------------------------------------------------------- city: buildings
 const BCOLORS = ['#7a4636', '#8a8378', '#6d5a48', '#556570', '#9a8466', '#5e4a44'];
 const BLD = [], BGRID = new Map(), BCELL = 256;
+const gkey = (gx, gy) => (gx + 8192) * 16384 + (gy + 8192); // a number, not a string, so look-ups make no garbage
 (function buildCity() {
   for (const side of [-1, 1]) {
     let s = -200;
@@ -140,7 +194,7 @@ const BLD = [], BGRID = new Map(), BCELL = 256;
           const cx = (p[0] + p[2] + p[4] + p[6]) / 4, cy = (p[1] + p[3] + p[5] + p[7]) / 4;
           const b = { p, cx, cy, c: (rnd() * BCOLORS.length) | 0 };
           BLD.push(b);
-          const key = Math.floor(cx / BCELL) + ',' + Math.floor(cy / BCELL);
+          const key = gkey(Math.floor(cx / BCELL), Math.floor(cy / BCELL));
           if (!BGRID.has(key)) BGRID.set(key, []); BGRID.get(key).push(b);
         }
       }
@@ -150,7 +204,6 @@ const BLD = [], BGRID = new Map(), BCELL = 256;
 })();
 
 // ---------------------------------------------------------------- art: chase-camera sprites (seen from behind) + city dressing
-const LITE = Q.get('lite') === '1';
 function hexRGB(hex) { const n = parseInt(hex.slice(1), 16); return [n >> 16, (n >> 8) & 255, n & 255]; }
 function lighten(hex, f) {
   let [r, g, b] = hexRGB(hex);
@@ -159,12 +212,16 @@ function lighten(hex, f) {
 }
 const HAZE = [214, 150, 120];
 function darkHex(hex, f) { const c = hexRGB(hex).map(v => Math.round(v * f)); return '#' + ((1 << 24) + (c[0] << 16) + (c[1] << 8) + c[2]).toString(16).slice(1); }
-const BSIDE = BCOLORS.map(c => darkHex(c, 0.68));
-const fogCache = {};
-function fogged(hex, t) { // t 0..1 blend toward haze, quantised for caching
-  const q = Math.round(clamp(t, 0, 1) * 8), k = hex + q; if (fogCache[k]) return fogCache[k];
-  const c = hexRGB(hex), f = q / 8; return fogCache[k] = `rgb(${(c[0] + (HAZE[0] - c[0]) * f) | 0},${(c[1] + (HAZE[1] - c[1]) * f) | 0},${(c[2] + (HAZE[2] - c[2]) * f) | 0})`;
+// Fog: every colour that fades into the haze, in 9 steps, made once. A colour is a number:
+// a building's front is its colour index, its side C_SIDE + index.
+const FOG_BASE = [...BCOLORS, ...BCOLORS.map(c => darkHex(c, 0.68)), '#24323c', '#e8c870', '#2a333c'];
+const C_SIDE = BCOLORS.length, C_SHOP = 2 * BCOLORS.length, C_LIT = C_SHOP + 1, C_DARK = C_SHOP + 2;
+const FOG = [];
+for (const hex of FOG_BASE) {
+  const c = hexRGB(hex);
+  for (let q = 0; q <= 8; q++) { const f = q / 8; FOG.push(`rgb(${(c[0] + (HAZE[0] - c[0]) * f) | 0},${(c[1] + (HAZE[1] - c[1]) * f) | 0},${(c[2] + (HAZE[2] - c[2]) * f) | 0})`); }
 }
+function fogged(id, t) { return FOG[id * 9 + Math.round(clamp(t, 0, 1) * 8)]; } // t 0..1 blend toward haze
 const SS = 6; // sprite pixels per world unit
 function sprite(w, h, draw) { // origin = bottom centre (ground contact)
   const c = document.createElement('canvas'); c.width = Math.ceil(w * SS); c.height = Math.ceil(h * SS);
@@ -293,19 +350,18 @@ for (const b of BLD) {
     b.n.push(nx, ny);
   }
 }
-// street dressing: lamps and trees along the pavement (grid-culled)
+// street dressing: lamps and trees along the pavement (grid-culled). The places are worked out even
+// when a feature is off, so the rest of the city comes out the same with or without it.
 const DECO = [], DGRID = new Map();
-function addDeco(d) { DECO.push(d); const k = Math.floor(d.x / BCELL) + ',' + Math.floor(d.y / BCELL); if (!DGRID.has(k)) DGRID.set(k, []); DGRID.get(k).push(d); }
-if (!LITE) {
-  for (const side of [-1, 1]) {
-    for (let s = 60; s < ROUTE_LEN; s += 140) {
-      if (JUNC.some(j => Math.abs(s - j.s) < 60)) continue;
-      routePos(s, side * (ROAD_HALF + 4), TMP); addDeco({ t: 'lamp', x: TMP.x, y: TMP.y, side });
-    }
-    for (let s = 120; s < ROUTE_LEN; s += 50 + rnd() * 70) {
-      if (rnd() < 0.5 || JUNC.some(j => Math.abs(s - j.s) < 60)) continue;
-      routePos(s, side * (ROAD_HALF + 9), TMP); addDeco({ t: 'tree', x: TMP.x, y: TMP.y });
-    }
+function addDeco(d) { DECO.push(d); const k = gkey(Math.floor(d.x / BCELL), Math.floor(d.y / BCELL)); if (!DGRID.has(k)) DGRID.set(k, []); DGRID.get(k).push(d); }
+for (const side of [-1, 1]) {
+  for (let s = 60; s < ROUTE_LEN; s += 140) {
+    if (JUNC.some(j => Math.abs(s - j.s) < 60)) continue;
+    if (LAMPS) { routePos(s, side * (ROAD_HALF + 4), TMP); addDeco({ t: 'lamp', x: TMP.x, y: TMP.y, side }); }
+  }
+  for (let s = 120; s < ROUTE_LEN; s += 50 + rnd() * 70) {
+    if (rnd() < 0.5 || JUNC.some(j => Math.abs(s - j.s) < 60)) continue;
+    if (TREES) { routePos(s, side * (ROAD_HALF + 9), TMP); addDeco({ t: 'tree', x: TMP.x, y: TMP.y, side }); }
   }
 }
 // skid marks ring buffer
@@ -316,9 +372,18 @@ const SKYLINE = []; for (let i = 0; i < 90; i++) SKYLINE.push(8 + rnd() * 34 + (
 
 // ---------------------------------------------------------------- audio
 let AC = null, AU = null;
+// sound effects playing at once, for the audio budget: when each recent one ends
+const VOICE_END = new Float64Array(32); let voiceI = 0, sfxStarted = 0, sfxMax = 0;
+function voice(end) {
+  const now = AC.currentTime; let n = 1;
+  for (let i = 0; i < VOICE_END.length; i++) if (VOICE_END[i] > now) n++;
+  VOICE_END[voiceI] = end; voiceI = (voiceI + 1) % VOICE_END.length;
+  sfxStarted++; if (n > sfxMax) sfxMax = n;
+}
 function initAudio() {
-  if (AC) { if (AC.state === 'suspended') AC.resume(); return; }
-  try { AC = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) { return; }
+  if (AC) { if (AC.state === 'suspended') AC.resume().catch(() => {}); return; }
+  try { AC = new (window.AudioContext || window.webkitAudioContext)({ latencyHint: LATENCY }); } catch (e) { return; }
+  if (AC.state === 'suspended') AC.resume().catch(() => {});
   const master = AC.createGain(); master.gain.value = 0.5; master.connect(AC.destination);
   const o1 = AC.createOscillator(); o1.type = 'sawtooth';
   const o2 = AC.createOscillator(); o2.type = 'square';
@@ -343,6 +408,7 @@ function sfxNoise(dur, freq, vol, type) {
   const fl = AC.createBiquadFilter(); fl.type = type || 'lowpass'; fl.frequency.value = freq;
   const g = AC.createGain(); g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(0.001, t + dur);
   src.connect(fl); fl.connect(g); g.connect(AU.master); src.start(t, Math.random() * 0.5); src.stop(t + dur + 0.05);
+  voice(t + dur + 0.05);
 }
 function sfxThump(vol, heavy) {
   if (!AU || vol <= 0.01) return;
@@ -350,6 +416,7 @@ function sfxThump(vol, heavy) {
   o.frequency.setValueAtTime(heavy ? 140 : 200, t); o.frequency.exponentialRampToValueAtTime(40, t + 0.15);
   g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(0.001, t + 0.18);
   o.connect(g); g.connect(AU.master); o.start(t); o.stop(t + 0.2);
+  voice(t + 0.2);
   sfxNoise(heavy ? 0.12 : 0.07, heavy ? 900 : 1500, vol * 0.7);
 }
 function sfxWhoosh(vol) {
@@ -359,6 +426,7 @@ function sfxWhoosh(vol) {
   fl.frequency.setValueAtTime(1800, t); fl.frequency.exponentialRampToValueAtTime(400, t + 0.35);
   const g = AC.createGain(); g.gain.setValueAtTime(0.001, t); g.gain.linearRampToValueAtTime(vol, t + 0.08); g.gain.exponentialRampToValueAtTime(0.001, t + 0.4);
   src.connect(fl); fl.connect(g); g.connect(AU.master); src.start(t, Math.random() * 0.5); src.stop(t + 0.45);
+  voice(t + 0.45);
 }
 const GEARS = [0, 0.16, 0.33, 0.52, 0.74, 1.0];
 function updateAudio(dt) {
@@ -386,7 +454,7 @@ function updateAudio(dt) {
   }
   AU.scrG.gain.setTargetAtTime(paused ? 0 : scr, t, 0.04);
   let nd = 1e9;
-  for (const c of cops) if (!c.crashed && !c.leaving) nd = Math.min(nd, Math.hypot(c.x - p.x, c.y - p.y));
+  for (let i = 0; i < cops.length; i++) { const c = cops[i]; if (!c.crashed && !c.leaving) nd = Math.min(nd, Math.hypot(c.x - p.x, c.y - p.y)); }
   AU.sir.frequency.setTargetAtTime(760 + 260 * Math.sin(time * TAU * 1.3), t, 0.02);
   AU.sirG.gain.setTargetAtTime(paused || state !== 'race' ? 0 : clamp(1 - nd / 700, 0, 1) * 0.07, t, 0.1);
 }
@@ -400,11 +468,13 @@ const ATK = {
 };
 const RIVAL_COLORS = ['#e04848', '#3cc04c', '#e8a020', '#a058e8', '#20c8c8', '#e868b0', '#b0b0b0', '#ff8040', '#6080ff', '#c0e040', '#804020', '#ffffff', '#40a080', '#d04080', '#8080a0'];
 const RIVAL_AGGR = [0.9, 0.15, 0.6, 0.1, 0.8, 0.4, 0.7, 0.3, 0.95, 0.2, 0.5, 0.65, 0.25, 0.85, 0.45];
+const RIVAL_LANES = [14, 42, 14, 28, -14], AUTO_LANES = [14, 42, 14, 28];
 
-let player, rivals, cops, riders, cars, obst, state = 'title', paused = false, time = 0, raceTime = 0, countT = 0;
+let player, rivals = [], cops = [], riders = [], cars = [], obst = [], state = 'title', paused = false, time = 0, raceTime = 0, countT = 0;
 let heat = 0, lastFightT = -99, spawnCd = 0, finishCount = 0, result = null, msg = '', msgT = 0, shake = 0;
 
 function look(body, jacket, helmet, legs, cop) { return { spr: riderSprites(body, jacket, helmet, legs, cop), jacket, legs }; }
+const COP_LOOK = look('#f2f2f2', '#1d2c6b', '#f2f2f2', '#1a1a2a', true);
 function makeRider(kind, color, s, lat, vmax, aggr, look) {
   routePos(s, lat, TMP);
   return {
@@ -412,8 +482,11 @@ function makeRider(kind, color, s, lat, vmax, aggr, look) {
     health: 100, crashed: 0, cvx: 0, cvy: 0, spin: 0, atk: null, atkT: 0, atkSide: 1, atkHit: false, cd: 0, wob: 0,
     flash: 0, ghost: 0, steerIn: 0, throttle: false, brake: false, finished: false, place: 0, finishTime: 0,
     vmax, aggr, lane: lat, laneT: rnd() * 2, foe: null, engT: 0, lostT: 0, leaving: false, dead: false, oil: 0,
+    lsx: NaN, lsy: NaN, // the last skid-mark point; NaN when not skidding (a number either way, so storing it makes no garbage)
   };
 }
+function rebuildRiders() { riders.length = 0; riders.push(player); for (const r of rivals) riders.push(r); for (const c of cops) riders.push(c); }
+let POS_STR = ['']; // 'POS p/n' for each place, made when the field size changes
 
 function resetRace() {
   seed = 777;
@@ -429,7 +502,7 @@ function resetRace() {
     rivals.push(makeRider('rival', RIVAL_COLORS[ci % 15], grid[i].s, grid[i].lat, 236 + rnd() * 24, RIVAL_AGGR[ci % 15], look(RIVAL_COLORS[ci % 15], JACKETS[ci % JACKETS.length], RIVAL_COLORS[(ci + 3) % 15], LEGS[ci % LEGS.length], false)));
     ci++;
   }
-  riders = [player, ...rivals];
+  rebuildRiders();
   cars = [];
   const lanes = [[42, 95], [14, 135], [-14, -130], [-42, -100]];
   for (let i = 0; i < N_TRAFFIC; i++) {
@@ -445,9 +518,13 @@ function resetRace() {
   }
   for (const o of obst) { routePos(o.s, o.lat, TMP); o.x = TMP.x; o.y = TMP.y; o.a = TMP.a; }
   heat = 0; lastFightT = -99; spawnCd = 0; finishCount = 0; result = null; raceTime = 0; msg = ''; msgT = 0;
+  time = 0; fxSeed = 99; skidI = 0; skidCount = 0; // so every Race starts the same, and Retry rides the same scene
+  raceSteps = 0; chaseOn = false;
+  if (POS_STR.length !== total + 1) { POS_STR = ['']; for (let p = 1; p <= total; p++) POS_STR.push('POS ' + p + '/' + total); }
   cam.a = RA[player.idx]; updateCamera(0);
 }
 function placeCar(c) { routePos(c.s, c.lat, TMP); c.x = TMP.x; c.y = TMP.y; c.a = c.v > 0 ? TMP.a : TMP.a + Math.PI; }
+function startRace() { resetRace(); state = 'count'; countT = AUTO ? 0 : 3; } // Enter on the Title screen, and Retry
 
 // ---------------------------------------------------------------- tracking & physics
 function track(e) {
@@ -457,6 +534,8 @@ function track(e) {
   e.lat = -Math.sin(a) * dx + Math.cos(a) * dy;
   e.s = best * STEP + Math.cos(a) * dx + Math.sin(a) * dy;
 }
+// The bench's Player can't crash or be hurt, so every run rides the whole script.
+function immune(e) { return BENCH && e === player; }
 
 function walls(e) {
   const lim = EDGE - 5;
@@ -467,7 +546,7 @@ function walls(e) {
   const vx = Math.cos(e.a) * e.v + e.sx, vy = Math.sin(e.a) * e.v + e.sy;
   const into = (-Math.sin(a) * vx + Math.cos(a) * vy) * side;
   if (into <= 0) return;
-  if (into > 95 && e.ghost <= 0) { crash(e, 'wall'); return; }
+  if (into > 95 && e.ghost <= 0 && !immune(e)) { crash(e, 'wall'); return; }
   damage(e, into * 0.1, null);
   e.v *= 0.86; e.sx = 0; e.sy = 0;
   e.a = a + angDiff(e.a, a) * 0.3;
@@ -506,13 +585,13 @@ function stepRider(e, dt) {
   track(e); walls(e);
   // skid marks from the rear tyre
   const skidding = (e.brake && e.v > 90) || e.oil > 0 || (Math.abs(e.steer) > 0.9 && e.v > 200) || e.wob > 1.5;
-  if (skidding && Math.abs(e.s - player.s) < 500) { const rx = e.x - Math.cos(e.a) * 9, ry = e.y - Math.sin(e.a) * 9; if (e.lsx !== undefined) addSkid(e.lsx, e.lsy, rx, ry); e.lsx = rx; e.lsy = ry; } else e.lsx = undefined;
+  if (skidding && Math.abs(e.s - player.s) < 500) { const rx = e.x - Math.cos(e.a) * 9, ry = e.y - Math.sin(e.a) * 9; if (e.lsx === e.lsx) addSkid(e.lsx, e.lsy, rx, ry); e.lsx = rx; e.lsy = ry; } else e.lsx = NaN;
   // attacks in progress
   if (e.atk) {
     const A = ATK[e.atk]; e.atkT += dt;
     if (!e.atkHit && e.atkT >= A.wind && e.atkT <= A.wind + A.act) {
       const t = findTarget(e, A.reach, e.atkSide);
-      if (t) { e.atkHit = true; landHit(e, t.o, e.atk, t.side); }
+      if (t) { e.atkHit = true; landHit(e, t, e.atk, TGT_SIDE); }
     }
     if (e.atkT > A.wind + A.act + 0.05) e.atk = null;
   }
@@ -524,9 +603,11 @@ function canHit(a, b) {
   if (a.kind === 'cop') return b.kind === 'player';
   return false;
 }
+let TGT_SIDE = 1; // the side findTarget found its target on (a module variable rather than a new object)
 function findTarget(e, reach, wantSide) {
   let best = null, bd = 1e9, bs = 1; const c = Math.cos(e.a), s = Math.sin(e.a);
-  for (const o of riders) {
+  for (let i = 0; i < riders.length; i++) {
+    const o = riders[i];
     if (o === e || o.crashed || o.ghost > 0 || o.dead || !canHit(e, o)) continue;
     const dx = o.x - e.x, dy = o.y - e.y, along = dx * c + dy * s, side = -dx * s + dy * c;
     if (Math.abs(along) < 18 && Math.abs(side) < reach && Math.abs(side) > 2) {
@@ -534,13 +615,14 @@ function findTarget(e, reach, wantSide) {
       const d = Math.abs(side) + Math.abs(along) * 0.5; if (d < bd) { bd = d; best = o; bs = Math.sign(side); }
     }
   }
-  return best ? { o: best, side: bs } : null;
+  TGT_SIDE = bs;
+  return best;
 }
 function startAttack(e, type) {
   if (e.cd > 0 || e.crashed || e.atk || state !== 'race') return;
   const A = ATK[type], t = findTarget(e, A.reach + 10, 0);
   e.atk = type; e.atkT = 0; e.atkHit = false; e.cd = A.cd + A.wind;
-  e.atkSide = t ? t.side : (e.steer < -0.2 ? -1 : 1);
+  e.atkSide = t ? TGT_SIDE : (e.steer < -0.2 ? -1 : 1);
   if (e === player) sfxNoise(0.08, 3000, 0.08, 'highpass');
 }
 function landHit(e, o, type, side) {
@@ -558,12 +640,12 @@ function landHit(e, o, type, side) {
   if (o.kind === 'cop' && e === player) o.lostT = 0;
 }
 function damage(e, amt, by) {
-  if (e.crashed || e.ghost > 0) return;
+  if (e.crashed || e.ghost > 0 || immune(e)) return;
   e.health -= amt;
   if (e.health <= 0) { e.health = 0; crash(e, by ? 'ko' : 'scrape'); }
 }
 function crash(e, why) {
-  if (e.crashed || e.dead) return;
+  if (e.crashed || e.dead || immune(e)) return;
   e.crashed = e.kind === 'cop' ? 2 : 3;
   e.cvx = Math.cos(e.a) * e.v * 0.7 + e.sx; e.cvy = Math.sin(e.a) * e.v * 0.7 + e.sy;
   const sp = Math.hypot(e.cvx, e.cvy) || 1; e.cdx = e.cvx / sp; e.cdy = e.cvy / sp; e.ra = rnd() * TAU; e.crashDur = e.crashed;
@@ -578,16 +660,16 @@ function crash(e, why) {
     if (activeCops() === 0 && !cops.some(c => c.leaving)) { heat = 0; if (state === 'race') { msg = 'COPS DOWN — HEAT CLEARED'; msgT = 2; } }
   }
 }
-function activeCops() { let n = 0; for (const c of cops) if (!c.crashed && !c.leaving && !c.dead) n++; return n; }
+function activeCops() { let n = 0; for (let i = 0; i < cops.length; i++) { const c = cops[i]; if (!c.crashed && !c.leaving && !c.dead) n++; } return n; }
 
 // collisions: rider vs boxes (cars, barriers) and rider vs rider
-function boxHit(e, b, bvx, bvy) {
+function boxHit(e, b) { // b's velocity comes from its heading and speed (0 for barriers)
   const c = Math.cos(b.a), s = Math.sin(b.a), dx = e.x - b.x, dy = e.y - b.y;
   const along = dx * c + dy * s, side = -dx * s + dy * c, hl = b.len / 2 + 5, hw = b.wid / 2 + 5;
   if (Math.abs(along) >= hl || Math.abs(side) >= hw) return;
-  const vx = Math.cos(e.a) * e.v + e.sx - bvx, vy = Math.sin(e.a) * e.v + e.sy - bvy;
+  const bv = Math.abs(b.v), vx = Math.cos(e.a) * e.v + e.sx - c * bv, vy = Math.sin(e.a) * e.v + e.sy - s * bv;
   const rel = Math.hypot(vx, vy);
-  if (rel > 85 && e.ghost <= 0) { crash(e, 'traffic'); return; }
+  if (rel > 85 && e.ghost <= 0 && !immune(e)) { crash(e, 'traffic'); return; }
   // push out along the smaller penetration axis
   const pa = hl - Math.abs(along), ps = hw - Math.abs(side);
   if (pa < ps) { const k = Math.sign(along) * pa; e.x += c * k; e.y += s * k; }
@@ -608,11 +690,12 @@ function riderPush(a, b) {
 const LANES = [42, 14, -14, -42];
 function laneBlock(e, lane) {
   let worst = null, wd = 1e9;
-  for (const c of cars) {
-    const ds = c.s - e.s, range = 50 + Math.max(0, e.v - c.v) * 0.9;
+  for (let i = 0; i < cars.length; i++) {
+    const c = cars[i], ds = c.s - e.s, range = 50 + Math.max(0, e.v - c.v) * 0.9;
     if (ds > -18 && ds < range && Math.abs(c.lat - lane) < 20 && ds < wd) { wd = ds; worst = c; }
   }
-  for (const o of obst) {
+  for (let i = 0; i < obst.length; i++) {
+    const o = obst[i];
     if (o.type !== 'barrier') continue;
     const ds = o.s - e.s, range = 40 + e.v * 0.9;
     if (ds > -10 && ds < range && Math.abs(o.lat - lane) < 22 && ds < wd) { wd = ds; worst = o; }
@@ -623,7 +706,8 @@ function avoid(e, target) {
   const blk = laneBlock(e, e.lane);
   if (!blk) return target;
   let bestLane = null, bd = 1e9;
-  for (const L of LANES) {
+  for (let i = 0; i < LANES.length; i++) {
+    const L = LANES[i];
     if (laneBlock(e, L)) continue;
     const d = Math.abs(L - e.lat) + (L < 0 ? 25 : 0);
     if (d < bd) { bd = d; bestLane = L; }
@@ -646,12 +730,12 @@ function aiRival(e, dt) {
   const cu = 1 + clamp(diff / 1500, -1, 1) * 0.1;
   let target = e.vmax * cu * (1 - Math.min(0.45, bendAhead(e) * 0.32));
   e.laneT -= dt;
-  if (e.laneT <= 0 && !e.foe) { e.laneT = 2 + rnd() * 3; e.lane = [14, 42, 14, 28, -14][(rnd() * 5) | 0]; }
+  if (e.laneT <= 0 && !e.foe) { e.laneT = 2 + rnd() * 3; e.lane = RIVAL_LANES[(rnd() * 5) | 0]; }
   // pick a fight
   e.engT -= dt;
   if (!e.foe && e.aggr > 0.3 && e.engT < -2 && rnd() < dt * e.aggr * 0.8) {
     let best = null, bd = 120;
-    for (const o of riders) { if (o === e || o.kind === 'cop' || o.crashed || o.finished) continue; const d = Math.abs(o.s - e.s); if (d < bd) { bd = d; best = o; } }
+    for (let i = 0; i < riders.length; i++) { const o = riders[i]; if (o === e || o.kind === 'cop' || o.crashed || o.finished) continue; const d = Math.abs(o.s - e.s); if (d < bd) { bd = d; best = o; } }
     if (best) { e.foe = best; e.engT = 3 + rnd() * 3; }
   }
   if (e.foe) {
@@ -663,8 +747,20 @@ function aiRival(e, dt) {
   steerTo(e, target);
   if (e.cd <= 0 && !e.atk && rnd() < dt * e.aggr * 3.5) {
     const t = findTarget(e, ATK.kick.reach, 0);
-    if (t) startAttack(e, (rnd() < 0.4 && Math.abs(t.o.lat - e.lat) > 18) ? 'kick' : 'punch');
+    if (t) startAttack(e, (rnd() < 0.4 && Math.abs(t.lat - e.lat) > 18) ? 'kick' : 'punch');
   }
+}
+// The autopilot: rides the Player's bike for the bench and for autostart=1. It keeps to the right-hand
+// lanes, dodges Traffic and barriers like a Rival, and never attacks.
+function aiPlayer(dt) {
+  const e = player;
+  if (e.crashed) { e.throttle = e.brake = false; e.steerIn = 0; return; }
+  // the bench's start pack: a little under the Rivals' pace, so the pack stays around the Player
+  let target = BENCH && raceTime < DUR / 3 ? VMAX * 0.86 : VMAX;
+  e.laneT -= dt;
+  if (e.laneT <= 0) { e.laneT = 3 + rnd() * 3; e.lane = AUTO_LANES[(rnd() * AUTO_LANES.length) | 0]; }
+  target = avoid(e, target);
+  steerTo(e, target);
 }
 function aiCop(e, dt) {
   if (e.crashed) return;
@@ -685,27 +781,30 @@ function aiCop(e, dt) {
 function updateHeat(dt) {
   if (time - lastFightT > 4) heat = Math.max(0, heat - 4 * dt);
   spawnCd = Math.max(0, spawnCd - dt);
-  if (heat < HEAT_T) { for (const c of cops) if (!c.crashed) c.leaving = true; }
+  if (heat < HEAT_T) { for (let i = 0; i < cops.length; i++) if (!cops[i].crashed) cops[i].leaving = true; }
   const want = heat >= HEAT_T ? Math.min(4, 1 + Math.floor((heat - HEAT_T) / 20)) : 0;
+  let changed = false;
   if (activeCops() < want && spawnCd <= 0 && player.s > 500 && !player.crashed) {
     const s = player.s - 380, lat = LANES[(rnd() * 4) | 0];
-    const c = makeRider('cop', '#f0f0f0', s, lat, COP_VMAX, 0, look('#f2f2f2', '#1d2c6b', '#f2f2f2', '#1a1a2a', true));
+    const c = makeRider('cop', '#f0f0f0', s, lat, COP_VMAX, 0, COP_LOOK);
     c.v = Math.min(COP_VMAX, player.v + 30); c.idx = Math.round(s / STEP); track(c);
-    cops.push(c); spawnCd = 2;
+    cops.push(c); spawnCd = 2; changed = true;
     if (activeCops() === 1) { msg = 'COPS!'; msgT = 1.5; }
   }
-  for (let i = cops.length - 1; i >= 0; i--) if (cops[i].dead) cops.splice(i, 1);
-  riders = [player, ...rivals, ...cops];
+  for (let i = cops.length - 1; i >= 0; i--) if (cops[i].dead) { cops.splice(i, 1); changed = true; }
+  if (changed) rebuildRiders();
 }
 
 // ---------------------------------------------------------------- traffic
+function laneTaken(c, s) { for (let i = 0; i < cars.length; i++) { const o = cars[i]; if (o !== c && o.lat === c.lat && Math.abs(o.s - s) < 70) return true; } return false; }
 function updateTraffic(dt) {
-  for (const c of cars) {
+  for (let i = 0; i < cars.length; i++) {
+    const c = cars[i];
     c.s += c.v * dt;
     const rel = c.s - player.s;
     if (rel < -600 || rel > 2300 || c.s > ROUTE_LEN - 20 || c.s < 20) {
       let ns = 0, tries = 0;
-      do { ns = player.s + 1300 + rnd() * 900; tries++; } while (tries < 6 && cars.some(o => o !== c && o.lat === c.lat && Math.abs(o.s - ns) < 70));
+      do { ns = player.s + 1300 + rnd() * 900; tries++; } while (tries < 6 && laneTaken(c, ns));
       c.s = Math.min(ns, ROUTE_LEN - 40); c.passed = false;
     }
     placeCar(c);
@@ -723,53 +822,74 @@ function update(dt) {
   shake = Math.max(0, shake - 20 * dt);
   if (state === 'count') {
     countT -= dt;
-    if (countT <= 0) { state = 'race'; msg = 'GO!'; msgT = 1; }
+    if (countT <= 0) { state = 'race'; msg = 'GO!'; msgT = 1; onGo(); }
     updateCamera(dt); return;
   }
   if (state !== 'race') { updateCamera(dt); return; }
-  raceTime += dt;
+  raceTime += dt; raceSteps++;
+  if (msg === 'CRASH!' && !player.crashed) msgT = 0;
+  if (BENCH) benchScript();
   // player input
-  player.throttle = !!keys.ArrowUp; player.brake = !!keys.ArrowDown;
-  player.steerIn = (keys.ArrowRight ? 1 : 0) - (keys.ArrowLeft ? 1 : 0);
-  for (const r of rivals) aiRival(r, dt);
-  for (const c of cops) aiCop(c, dt);
-  for (const e of riders) stepRider(e, dt);
+  if (AUTO) aiPlayer(dt);
+  else {
+    player.throttle = !!keys.ArrowUp; player.brake = !!keys.ArrowDown;
+    player.steerIn = (keys.ArrowRight ? 1 : 0) - (keys.ArrowLeft ? 1 : 0);
+  }
+  for (let i = 0; i < rivals.length; i++) aiRival(rivals[i], dt);
+  for (let i = 0; i < cops.length; i++) aiCop(cops[i], dt);
+  for (let i = 0; i < riders.length; i++) stepRider(riders[i], dt);
   updateTraffic(dt);
-  for (const e of riders) {
+  for (let i = 0; i < riders.length; i++) {
+    const e = riders[i];
     if (e.crashed || e.dead) continue;
-    for (const c of cars) boxHit(e, c, Math.cos(c.a) * Math.abs(c.v), Math.sin(c.a) * Math.abs(c.v));
-    for (const o of obst) {
+    for (let k = 0; k < cars.length; k++) boxHit(e, cars[k]);
+    for (let k = 0; k < obst.length; k++) {
+      const o = obst[k];
       if (Math.abs(o.s - e.s) > 30) continue;
-      if (o.type === 'barrier') boxHit(e, o, 0, 0);
+      if (o.type === 'barrier') boxHit(e, o);
       else if (Math.hypot(o.x - e.x, o.y - e.y) < o.r + 4 && e.oil <= 0) { e.oil = 0.8; e.wob += 2.5; }
     }
   }
   for (let i = 0; i < riders.length; i++) for (let j = i + 1; j < riders.length; j++) riderPush(riders[i], riders[j]);
   // finish
-  for (const e of riders) {
+  for (let i = 0; i < riders.length; i++) {
+    const e = riders[i];
     if (e.kind === 'cop' || e.finished || e.s < FINISH_S) continue;
+    if (BENCH && e === player) continue; // the bench ends on time, not at the Finish
     e.finished = true; e.place = ++finishCount; e.finishTime = raceTime;
     if (e === player) { endRace(false); return; }
   }
   updateHeat(dt);
   updateCamera(dt);
+  if (BENCH && (FIXED ? raceSteps >= Math.round(DUR * SIM_HZ) : raceTime >= DUR)) benchRaceOver = true;
 }
 function standings() {
   const list = [player, ...rivals];
   list.sort((a, b) => (a.finished && b.finished) ? a.place - b.place : a.finished ? -1 : b.finished ? 1 : b.s - a.s);
   return list;
 }
+// the Player's place, as standings() orders it, without making a list every frame
+function playerPos() {
+  let ahead = 0;
+  for (let i = 0; i < rivals.length; i++) {
+    const r = rivals[i];
+    if (player.finished) { if (r.finished && r.place < player.place) ahead++; }
+    else if (r.finished || r.s > player.s) ahead++;
+  }
+  return ahead + 1;
+}
 function endRace(isBusted) {
   state = 'done';
   const st = standings();
   if (isBusted) { st.splice(st.indexOf(player), 1); st.push(player); }
   result = { busted: isBusted, pos: st.indexOf(player) + 1, time: raceTime, list: st };
+  if (MODE === 'play') finishPlay();
 }
 function busted() { endRace(true); }
 
 // ---------------------------------------------------------------- camera: drone close behind the Player
 const FOV = 72 * Math.PI / 180, F = (W / 2) / Math.tan(FOV / 2), HOR = Math.round(H * 0.3);
-const CAM_H = 30, NEAR = 6, FAR = 1500;
+const CAM_H = 30, NEAR = 6;
 const cam = { x: 0, y: 0, a: 0, ca: 1, sa: 0, back: 75 };
 function updateCamera(dt) {
   const p = player, road = RA[p.idx];
@@ -783,17 +903,17 @@ function updateCamera(dt) {
 const CP = { x: 0, z: 0 };
 function toCam(x, y, out) { const dx = x - cam.x, dy = y - cam.y; out.z = dx * cam.ca + dy * cam.sa; out.x = -dx * cam.sa + dy * cam.ca; return out; }
 // clip a camera-space polygon [x,z,h,...] against the near plane, project, and add to the current path
-const CLIP = [];
+const CLIP = new Float64Array(48);
 function polyPath(pts) {
-  CLIP.length = 0; const n = pts.length / 3;
+  let m = 0; const n = pts.length / 3;
   for (let i = 0; i < n; i++) {
     const ax = pts[i * 3], az = pts[i * 3 + 1], ah = pts[i * 3 + 2], j = (i + 1) % n, bx = pts[j * 3], bz = pts[j * 3 + 1], bh = pts[j * 3 + 2];
     const ain = az >= NEAR, bin = bz >= NEAR;
-    if (ain) CLIP.push(ax, az, ah);
-    if (ain !== bin) { const t = (NEAR - az) / (bz - az); CLIP.push(ax + (bx - ax) * t, NEAR, ah + (bh - ah) * t); }
+    if (ain) { CLIP[m++] = ax; CLIP[m++] = az; CLIP[m++] = ah; }
+    if (ain !== bin) { const t = (NEAR - az) / (bz - az); CLIP[m++] = ax + (bx - ax) * t; CLIP[m++] = NEAR; CLIP[m++] = ah + (bh - ah) * t; }
   }
-  if (CLIP.length < 9) return false;
-  for (let i = 0; i < CLIP.length; i += 3) {
+  if (m < 9) return false;
+  for (let i = 0; i < m; i += 3) {
     const k = F / CLIP[i + 1], sx = W / 2 + CLIP[i] * k + shx, sy = HOR + (CAM_H - CLIP[i + 2]) * k + shy;
     if (i === 0) ctx.moveTo(sx, sy); else ctx.lineTo(sx, sy);
   }
@@ -812,10 +932,11 @@ function groundQuad(x1, y1, x2, y2, x3, y3, x4, y4) {
 // ---------------------------------------------------------------- render
 let shx = 0, shy = 0;
 const SKY = (() => { const g = ctx.createLinearGradient(0, 0, 0, HOR); g.addColorStop(0, '#3b4f80'); g.addColorStop(0.6, '#c0806a'); g.addColorStop(1, '#f0a868'); return g; })();
-const DRAW = []; // depth-sorted objects
 // road projection: each visible route sample is projected once, at a fixed set of lateral offsets
 const LATS = [-EDGE, -ROAD_HALF - 1.6, -ROAD_HALF, -ROAD_HALF + 3.5, -ROAD_HALF + 4.6, -28.6, -27.4, -2.2, -1.1, 1.1, 2.2, 27.4, 28.6, ROAD_HALF - 4.6, ROAD_HALF - 3.5, ROAD_HALF, ROAD_HALF + 1.6, EDGE];
-const NL = LATS.length, LI = {}; LATS.forEach((l, i) => { LI[l] = i; });
+const NL = LATS.length; // indices into LATS, left to right:
+const L_EDGE_L = 0, L_KERB_L = 1, L_ROAD_L = 2, L_WHITE_L0 = 3, L_WHITE_L1 = 4, L_DASH_L0 = 5, L_DASH_L1 = 6, L_YELLOW_L0 = 7, L_YELLOW_L1 = 8;
+const L_YELLOW_R0 = 9, L_YELLOW_R1 = 10, L_DASH_R0 = 11, L_DASH_R1 = 12, L_WHITE_R0 = 13, L_WHITE_R1 = 14, L_ROAD_R = 15, L_KERB_R = 16, L_EDGE_R = 17;
 const MAXV = 500, VS = new Int32Array(MAXV), VX = new Float32Array(MAXV * NL), VY = new Float32Array(MAXV * NL), VZ = new Float32Array(MAXV);
 let NV = 0;
 function projectRoad() {
@@ -834,9 +955,9 @@ function projectRoad() {
     i += z0 < 250 ? 1 : z0 < 600 ? 2 : 4;
   }
 }
-// one polygon for the band between two lateral offsets: left edge out, right edge back
-function bandPoly(la, lb, maxZ) {
-  const a = LI[la], b = LI[lb]; let n = NV; if (maxZ) while (n > 1 && VZ[n - 1] > maxZ) n--;
+// one polygon for the band between two lateral offsets (indices into LATS): left edge out, right edge back
+function bandPoly(a, b, maxZ) {
+  let n = NV; if (maxZ) while (n > 1 && VZ[n - 1] > maxZ) n--;
   if (n < 2) return;
   ctx.moveTo(VX[a], VY[a]);
   for (let v = 1; v < n; v++) ctx.lineTo(VX[v * NL + a], VY[v * NL + a]);
@@ -844,8 +965,7 @@ function bandPoly(la, lb, maxZ) {
   ctx.closePath();
 }
 // alternating quads (lane dashes, speed banding), keyed on route distance so they stay put on the road
-function dashQuads(la, lb, period, maxZ) {
-  const a = LI[la], b = LI[lb];
+function dashQuads(a, b, period, maxZ) {
   for (let v = 0; v < NV - 1; v++) {
     if (VZ[v] > maxZ) break;
     if (((VS[v] / period) | 0) % 2) continue;
@@ -853,14 +973,34 @@ function dashQuads(la, lb, period, maxZ) {
     ctx.moveTo(VX[o + a], VY[o + a]); ctx.lineTo(VX[q + a], VY[q + a]); ctx.lineTo(VX[q + b], VY[q + b]); ctx.lineTo(VX[o + b], VY[o + b]); ctx.closePath();
   }
 }
-const DPOOL = []; let DN = 0;
-function pushDraw(z, t, o) { let d = DPOOL[DN]; if (!d) d = DPOOL[DN] = { z: 0, t: 0, o: null }; d.z = z; d.t = t; d.o = o; DN++; DRAW.push(d); }
+// depth-sorted objects: pooled entries and a typed array of sort keys, so sorting makes no garbage
+const DMAX = 2048, DKEY = new Float64Array(DMAX), DPOOL = []; let DN = 0;
+for (let i = 0; i < DMAX; i++) DPOOL.push({ z: 0, t: 0, o: null });
+function pushDraw(z, t, o) {
+  if (DN >= DMAX) return;
+  const d = DPOOL[DN]; d.z = z; d.t = t; d.o = o;
+  const far = FAR + 1000 - z; // larger for nearer objects, so they sort later and are drawn on top
+  DKEY[DN] = (far > 0 ? Math.round(far * 8) : 0) * DMAX + DN; // ties keep their order
+  DN++;
+}
+const GAPS = [701, 301, 132, 57, 23, 10, 4, 1];
+function sortDraw() { // Shell sort, in place: Array.prototype.sort allocates a work array on every call
+  for (let g = 0; g < GAPS.length; g++) {
+    const gap = GAPS[g]; if (gap >= DN) continue;
+    for (let i = gap; i < DN; i++) {
+      const k = DKEY[i]; let j = i;
+      while (j >= gap && DKEY[j - gap] > k) { DKEY[j] = DKEY[j - gap]; j -= gap; }
+      DKEY[j] = k;
+    }
+  }
+}
+const CHEQ_S = [START_S, FINISH_S], DECO_FAR = Math.min(900, FAR);
 function render() {
-  shx = shake ? (Math.random() - 0.5) * shake : 0; shy = shake ? (Math.random() - 0.5) * shake : 0;
+  shx = shake ? (fxRnd() - 0.5) * shake : 0; shy = shake ? (fxRnd() - 0.5) * shake : 0;
   ctx.setTransform(1, 0, 0, 1, 0, 0);
   ctx.fillStyle = SKY; ctx.fillRect(0, 0, W, HOR + 1);
   // distant skyline, scrolls with camera yaw
-  if (!LITE) {
+  if (SKYLINE_ON) {
     ctx.fillStyle = '#6a5068'; ctx.beginPath();
     const n = SKYLINE.length, seg = TAU / n;
     for (let i = 0; i < n; i++) {
@@ -872,23 +1012,25 @@ function render() {
   }
   ctx.fillStyle = '#34302c'; ctx.fillRect(0, HOR, W, H - HOR);
   projectRoad();
-  ctx.beginPath(); bandPoly(-EDGE, EDGE); ctx.fillStyle = '#8f897c'; ctx.fill();               // pavement
-  ctx.beginPath();                                                                            // junction cross-streets
-  for (const j of JUNC) {
+  ctx.beginPath(); bandPoly(L_EDGE_L, L_EDGE_R, 0); ctx.fillStyle = '#8f897c'; ctx.fill();            // pavement
+  ctx.beginPath();                                                                                      // junction cross-streets
+  for (let i = 0; i < JUNC.length; i++) {
+    const j = JUNC[i];
     if (j.s < player.s - 200 || j.s > player.s + FAR) continue;
     const a = routePos(j.s - 32, -EDGE - 240, TMP), ax = a.x, ay = a.y, b = routePos(j.s + 32, -EDGE - 240, TMP), bx = b.x, by = b.y;
     const c = routePos(j.s + 32, EDGE + 240, TMP), cx = c.x, cy = c.y, d = routePos(j.s - 32, EDGE + 240, TMP);
     groundQuad(ax, ay, bx, by, cx, cy, d.x, d.y);
   }
   ctx.fillStyle = '#403d39'; ctx.fill();
-  ctx.beginPath(); bandPoly(-ROAD_HALF, ROAD_HALF); ctx.fillStyle = '#403d39'; ctx.fill();     // asphalt
-  if (!LITE) { ctx.beginPath(); dashQuads(-ROAD_HALF, ROAD_HALF, 8, 900); ctx.fillStyle = '#45423d'; ctx.fill(); }
-  ctx.beginPath(); bandPoly(-ROAD_HALF - 1.6, -ROAD_HALF); bandPoly(ROAD_HALF, ROAD_HALF + 1.6); ctx.fillStyle = '#cdc6b4'; ctx.fill(); // kerbs
-  ctx.beginPath(); bandPoly(-2.2, -1.1, 1100); bandPoly(1.1, 2.2, 1100); ctx.fillStyle = '#e0b22c'; ctx.fill();                          // double yellow
-  ctx.beginPath(); bandPoly(-ROAD_HALF + 3.5, -ROAD_HALF + 4.6, 1100); bandPoly(ROAD_HALF - 4.6, ROAD_HALF - 3.5, 1100);
-  dashQuads(-28.6, -27.4, 4, 700); dashQuads(27.4, 28.6, 4, 700); ctx.fillStyle = '#d6d3c8'; ctx.fill();                                // white lines
+  ctx.beginPath(); bandPoly(L_ROAD_L, L_ROAD_R, 0); ctx.fillStyle = '#403d39'; ctx.fill();           // asphalt
+  if (BANDING) { ctx.beginPath(); dashQuads(L_ROAD_L, L_ROAD_R, 8, 900); ctx.fillStyle = '#45423d'; ctx.fill(); }
+  ctx.beginPath(); bandPoly(L_KERB_L, L_ROAD_L, 0); bandPoly(L_ROAD_R, L_KERB_R, 0); ctx.fillStyle = '#cdc6b4'; ctx.fill(); // kerbs
+  ctx.beginPath(); bandPoly(L_YELLOW_L0, L_YELLOW_L1, 1100); bandPoly(L_YELLOW_R0, L_YELLOW_R1, 1100); ctx.fillStyle = '#e0b22c'; ctx.fill(); // double yellow
+  ctx.beginPath(); bandPoly(L_WHITE_L0, L_WHITE_L1, 1100); bandPoly(L_WHITE_R0, L_WHITE_R1, 1100);
+  dashQuads(L_DASH_L0, L_DASH_L1, 4, 700); dashQuads(L_DASH_R0, L_DASH_R1, 4, 700); ctx.fillStyle = '#d6d3c8'; ctx.fill();  // white lines
   // start / finish chequers
-  for (const s0 of [START_S, FINISH_S]) {
+  for (let ci = 0; ci < CHEQ_S.length; ci++) {
+    const s0 = CHEQ_S[ci];
     if (s0 < player.s - 150 || s0 > player.s + FAR) continue;
     for (let r = 0; r < 2; r++) for (let k = -ROAD_HALF; k < ROAD_HALF; k += 8) {
       ctx.beginPath();
@@ -897,7 +1039,8 @@ function render() {
     }
   }
   // oil patches & skid marks (ground decals)
-  for (const o of obst) {
+  for (let i = 0; i < obst.length; i++) {
+    const o = obst[i];
     if (o.type !== 'oil' || o.s < player.s - 120 || o.s > player.s + 900) continue;
     toCam(o.x, o.y, CP); if (CP.z < NEAR + 5) continue;
     const k = F / CP.z; ctx.fillStyle = '#141418'; ctx.beginPath();
@@ -913,19 +1056,23 @@ function render() {
     ctx.strokeStyle = 'rgba(12,12,12,0.5)'; ctx.lineWidth = Math.max(1, W / 480); ctx.stroke();
   }
   // gather depth-sorted objects
-  DRAW.length = 0; DN = 0;
+  DN = 0;
   const g0x = Math.floor((cam.x - FAR) / BCELL), g1x = Math.floor((cam.x + FAR) / BCELL), g0y = Math.floor((cam.y - FAR) / BCELL), g1y = Math.floor((cam.y + FAR) / BCELL);
   for (let gx = g0x; gx <= g1x; gx++) for (let gy = g0y; gy <= g1y; gy++) {
-    const l = BGRID.get(gx + ',' + gy);
-    if (l) for (const b of l) { toCam(b.cx, b.cy, CP); if (CP.z > -80 && CP.z < FAR && Math.abs(CP.x) < CP.z * 1.2 + 150) pushDraw(CP.z, 0, b); }
-    if (!LITE) { const d = DGRID.get(gx + ',' + gy); if (d) for (const o of d) { toCam(o.x, o.y, CP); if (CP.z > NEAR + 2 && CP.z < 900 && Math.abs(CP.x) < CP.z * 0.8 + 20) pushDraw(CP.z, 1, o); } }
+    const key = gkey(gx, gy);
+    const l = BGRID.get(key);
+    if (l) for (let i = 0; i < l.length; i++) { const b = l[i]; toCam(b.cx, b.cy, CP); if (CP.z > -80 && CP.z < FAR && Math.abs(CP.x) < CP.z * 1.2 + 150) pushDraw(CP.z, 0, b); }
+    const dl = DGRID.get(key);
+    if (dl) for (let i = 0; i < dl.length; i++) { const o = dl[i]; toCam(o.x, o.y, CP); if (CP.z > NEAR + 2 && CP.z < DECO_FAR && Math.abs(CP.x) < CP.z * 0.8 + 20) pushDraw(CP.z, 1, o); }
   }
-  for (const c of cars) { if (c.s < player.s - 150 || c.s > player.s + FAR) continue; toCam(c.x, c.y, CP); if (CP.z > NEAR + 2) pushDraw(CP.z, 2, c); }
-  for (const o of obst) { if (o.type !== 'barrier' || o.s < player.s - 150 || o.s > player.s + FAR) continue; toCam(o.x, o.y, CP); if (CP.z > NEAR + 2) pushDraw(CP.z, 3, o); }
-  for (const j of JUNC) for (const sd of [-1, 1]) { if (j.s < player.s - 150 || j.s > player.s + FAR) continue; routePos(j.s, sd * (EDGE - 2), TMP); toCam(TMP.x, TMP.y, CP); if (CP.z > NEAR + 2) DRAW.push({ z: CP.z, t: 4, o: { s: j.s, sd } }); }
-  for (const e of riders) { if (e.dead) continue; toCam(e.x, e.y, CP); if (CP.z > NEAR + 2 && CP.z < FAR) pushDraw(CP.z, 5, e); }
-  DRAW.sort((a, b) => b.z - a.z);
-  for (const d of DRAW) {
+  for (let i = 0; i < cars.length; i++) { const c = cars[i]; if (c.s < player.s - 150 || c.s > player.s + FAR) continue; toCam(c.x, c.y, CP); if (CP.z > NEAR + 2) pushDraw(CP.z, 2, c); }
+  for (let i = 0; i < obst.length; i++) { const o = obst[i]; if (o.type !== 'barrier' || o.s < player.s - 150 || o.s > player.s + FAR) continue; toCam(o.x, o.y, CP); if (CP.z > NEAR + 2) pushDraw(CP.z, 3, o); }
+  for (let i = 0; i < JBAR.length; i++) { const jb = JBAR[i]; if (jb.s < player.s - 150 || jb.s > player.s + FAR) continue; routePos(jb.s, jb.sd * (EDGE - 2), TMP); toCam(TMP.x, TMP.y, CP); if (CP.z > NEAR + 2) pushDraw(CP.z, 4, jb); }
+  for (let i = 0; i < riders.length; i++) { const e = riders[i]; if (e.dead) continue; toCam(e.x, e.y, CP); if (CP.z > NEAR + 2 && CP.z < FAR) pushDraw(CP.z, 5, e); }
+  sortDraw();
+  if (BENCH) CNT[7] = DN;
+  for (let i = 0; i < DN; i++) {
+    const d = DPOOL[DKEY[i] % DMAX];
     if (d.t === 0) drawBuilding(d.o);
     else if (d.t === 1) drawDeco(d.o, d.z);
     else if (d.t === 2) drawCar(d.o);
@@ -934,7 +1081,8 @@ function render() {
     else drawRider(d.o);
   }
   ctx.setTransform(1, 0, 0, 1, 0, 0);
-  drawHUD();
+  if (HUD) drawHUD();
+  drawScreens();
 }
 const BQ = new Float64Array(12), WQ = new Float64Array(12), BCP = [{ x: 0, z: 0 }, { x: 0, z: 0 }, { x: 0, z: 0 }, { x: 0, z: 0 }];
 function drawBuilding(b) {
@@ -946,10 +1094,10 @@ function drawBuilding(b) {
     const A = BCP[k], B = BCP[(k + 1) % 4];
     if (A.z < NEAR && B.z < NEAR) continue;
     BQ[0] = A.x; BQ[1] = A.z; BQ[2] = 0; BQ[3] = B.x; BQ[4] = B.z; BQ[5] = 0; BQ[6] = B.x; BQ[7] = B.z; BQ[8] = b.h; BQ[9] = A.x; BQ[10] = A.z; BQ[11] = b.h;
-    const zf = Math.min(A.z, B.z), fog = (zf - 350) / 1100, base = BCOLORS[b.c];
+    const zf = Math.min(A.z, B.z), fog = (zf - 350) / 1100;
     ctx.beginPath(); if (!polyPath(BQ)) continue;
-    ctx.fillStyle = fogged(k === 0 ? base : BSIDE[b.c], fog); ctx.fill();
-    if (k === 0 && !LITE && zf < 520 && A.z > NEAR && B.z > NEAR) facadeDetail(b, A, B, fog);
+    ctx.fillStyle = fogged(k === 0 ? b.c : C_SIDE + b.c, fog); ctx.fill();
+    if (k === 0 && WINDOWS && zf < 520 && A.z > NEAR && B.z > NEAR) facadeDetail(b, A, B, fog);
   }
 }
 function facadeQuad(A, B, u0, u1, h0, h1) {
@@ -958,26 +1106,26 @@ function facadeQuad(A, B, u0, u1, h0, h1) {
   WQ[6] = WQ[3]; WQ[7] = WQ[4]; WQ[8] = h1; WQ[9] = WQ[0]; WQ[10] = WQ[1]; WQ[11] = h1;
   polyPath(WQ);
 }
-function facadeDetail(b, A, B, fog) {
-  const len = Math.hypot(B.x - A.x, B.z - A.z), cols = Math.max(1, Math.floor(len / 10)), rows = Math.floor((b.h - 12) / 11);
+const FK0 = new Float64Array(64), FK1 = new Float64Array(64), FX0 = new Float64Array(64), FX1 = new Float64Array(64);
+function facadeDetail(b, A, B, fog) { // shopfront, awning and windows (windows=0 turns them off)
+  const len = Math.hypot(B.x - A.x, B.z - A.z), cols = Math.min(64, Math.max(1, Math.floor(len / 10))), rows = Math.floor((b.h - 12) / 11);
   // shopfront + awning
-  ctx.beginPath(); facadeQuad(A, B, 0.06, 0.94, 1, 7.5); ctx.fillStyle = fogged('#24323c', fog); ctx.fill();
+  ctx.beginPath(); facadeQuad(A, B, 0.06, 0.94, 1, 7.5); ctx.fillStyle = fogged(C_SHOP, fog); ctx.fill();
   ctx.beginPath(); facadeQuad(A, B, 0.03, 0.97, 7.5, 9.5); ctx.fillStyle = b.awn; ctx.fill();
   // windows: project each column edge once; rows are just heights
-  const k0s = [], k1s = [], x0s = [], x1s = [];
   for (let c = 0; c < cols; c++) {
     const u0 = (c + 0.25) / cols, u1 = (c + 0.75) / cols, z0 = A.z + (B.z - A.z) * u0, z1 = A.z + (B.z - A.z) * u1;
-    k0s[c] = F / z0; k1s[c] = F / z1; x0s[c] = W / 2 + (A.x + (B.x - A.x) * u0) * k0s[c] + shx; x1s[c] = W / 2 + (A.x + (B.x - A.x) * u1) * k1s[c] + shx;
+    FK0[c] = F / z0; FK1[c] = F / z1; FX0[c] = W / 2 + (A.x + (B.x - A.x) * u0) * FK0[c] + shx; FX1[c] = W / 2 + (A.x + (B.x - A.x) * u1) * FK1[c] + shx;
   }
-  if (Math.abs(x1s[0] - x0s[0]) < 1.5) return;
+  if (Math.abs(FX1[0] - FX0[0]) < 1.5) return;
   for (let pass = 0; pass < 2; pass++) {
     ctx.beginPath(); let any = false;
     for (let c = 0; c < cols; c++) for (let r = 0; r < rows; r++) {
       if ((((b.seed + c * 7 + r * 13) % 6) === 0) !== (pass === 1)) continue; any = true;
       const h0 = CAM_H - 13 - r * 11, h1 = CAM_H - 19.5 - r * 11;
-      ctx.moveTo(x0s[c], HOR + h0 * k0s[c] + shy); ctx.lineTo(x1s[c], HOR + h0 * k1s[c] + shy); ctx.lineTo(x1s[c], HOR + h1 * k1s[c] + shy); ctx.lineTo(x0s[c], HOR + h1 * k0s[c] + shy); ctx.closePath();
+      ctx.moveTo(FX0[c], HOR + h0 * FK0[c] + shy); ctx.lineTo(FX1[c], HOR + h0 * FK1[c] + shy); ctx.lineTo(FX1[c], HOR + h1 * FK1[c] + shy); ctx.lineTo(FX0[c], HOR + h1 * FK0[c] + shy); ctx.closePath();
     }
-    if (any) { ctx.fillStyle = pass ? fogged('#e8c870', fog) : fogged('#2a333c', fog); ctx.fill(); }
+    if (any) { ctx.fillStyle = pass ? fogged(C_LIT, fog) : fogged(C_DARK, fog); ctx.fill(); }
   }
 }
 function billboard(spr, x, y, lean, flip) {
@@ -990,6 +1138,7 @@ function billboard(spr, x, y, lean, flip) {
   ctx.setTransform(1, 0, 0, 1, 0, 0);
 }
 function shadowAt(x, y, rx) {
+  if (!SHADOWS) return;
   toCam(x, y, CP); if (CP.z < NEAR + 2) return;
   const k = F / CP.z; ctx.fillStyle = 'rgba(0,0,0,0.35)'; ctx.beginPath();
   ctx.ellipse(W / 2 + CP.x * k + shx, HOR + CAM_H * k + shy, rx * k, rx * k * 0.28, 0, 0, TAU); ctx.fill();
@@ -1052,11 +1201,21 @@ function drawRider(e) {
 }
 // attack side relative to the rider's heading, mapped to screen left/right
 function sideOnScreen(e) { return Math.cos(angDiff(e.a, cam.a)) >= 0 ? e.atkSide : -e.atkSide; }
-const shadeCache = {};
-function shade(c) { if (shadeCache[c]) return shadeCache[c]; const n = parseInt(c.slice(1), 16); const r = (n >> 16) * 0.6 | 0, g = ((n >> 8) & 255) * 0.6 | 0, b = (n & 255) * 0.6 | 0; return shadeCache[c] = `rgb(${r},${g},${b})`; }
+
+// ---------------------------------------------------------------- HUD text, made once rather than every frame
+const FONTS = [];
+function font(size) { const px = Math.round(size * UI); return FONTS[px] || (FONTS[px] = 'bold ' + px + 'px monospace'); }
+function fmtT(t) { const m = Math.floor(t / 60), s = t - m * 60; return m + ':' + (s < 10 ? '0' : '') + s.toFixed(1); }
+const TIME_STR = []; // by tenths of a second, kept once made
+function timeStr(t) { const i = Math.max(0, Math.floor(t * 10)); return TIME_STR[i] || (TIME_STR[i] = fmtT(i / 10)); }
+const SPEED_STR = []; for (let i = 0; i <= 300; i++) SPEED_STR.push(i + ' km/h');
+const GEAR_STR = ['GEAR 0', 'GEAR 1', 'GEAR 2', 'GEAR 3', 'GEAR 4', 'GEAR 5'];
+const COUNT_STR = ['0', '1', '2', '3'];
+const CRASH_STR = []; for (let i = 0; i <= 40; i++) CRASH_STR.push('CRASH!  ' + (i / 10).toFixed(1));
+let perfLine = '', countLine = ''; // the perf lines in play, remade twice a second
 
 function txt(s, x, y, size, color, align) {
-  ctx.font = `bold ${Math.round(size * UI)}px monospace`; ctx.textAlign = align || 'left'; ctx.textBaseline = 'top';
+  ctx.font = font(size); ctx.textAlign = align || 'left'; ctx.textBaseline = 'top';
   ctx.fillStyle = '#000'; ctx.fillText(s, x + UI, y + UI); ctx.fillStyle = color; ctx.fillText(s, x, y);
 }
 function bar(x, y, w, h, f, color, label) {
@@ -1064,28 +1223,26 @@ function bar(x, y, w, h, f, color, label) {
   ctx.fillStyle = color; ctx.fillRect(x, y, w * clamp(f, 0, 1), h);
   txt(label, x, y - 9 * UI, 7, '#ddd');
 }
-function fmtT(t) { const m = Math.floor(t / 60), s = t - m * 60; return m + ':' + (s < 10 ? '0' : '') + s.toFixed(1); }
-const TS = { x: 0, y: 0 };
-function drawHUD() {
+function drawHUD() { // the in-race HUD (hud=0 turns it off)
   const u = UI, m = 6 * u;
   if (state === 'race' || state === 'count' || state === 'done') {
     // progress strip
     const x0 = 90 * u, x1 = W - 90 * u, y = m + 2 * u;
     ctx.fillStyle = 'rgba(0,0,0,0.5)'; ctx.fillRect(x0 - 2, y - 2, x1 - x0 + 4, 6 * u);
-    for (const r of rivals) { ctx.fillStyle = r.color; ctx.fillRect(x0 + (x1 - x0) * clamp((r.s - START_S) / (FINISH_S - START_S), 0, 1) - 1, y - u, 3 * u, 4 * u); }
+    for (let i = 0; i < rivals.length; i++) { const r = rivals[i]; ctx.fillStyle = r.color; ctx.fillRect(x0 + (x1 - x0) * clamp((r.s - START_S) / (FINISH_S - START_S), 0, 1) - 1, y - u, 3 * u, 4 * u); }
     ctx.fillStyle = '#ffe030'; ctx.fillRect(x0 + (x1 - x0) * clamp((player.s - START_S) / (FINISH_S - START_S), 0, 1) - 2, y - 2 * u, 4 * u, 6 * u);
     txt('FIN', x1 + 4, y - 2 * u, 7, '#fff');
-    const st = standings(), pos = st.indexOf(player) + 1;
-    txt(`POS ${pos}/${st.length}`, m, m, 10, '#fff');
-    txt(fmtT(raceTime), m, m + 12 * u, 8, '#ccc');
+    txt(POS_STR[playerPos()], m, m, 10, '#fff');
+    txt(timeStr(raceTime), m, m + 12 * u, 8, '#ccc');
     bar(m, H - 26 * u, 80 * u, 5 * u, player.health / 100, player.health > 35 ? '#40d060' : '#e04040', 'HEALTH');
     const hot = heat >= HEAT_T, fl = hot && ((time * 4) | 0) % 2;
     bar(m, H - 10 * u, 80 * u, 5 * u, heat / 100, fl ? '#ffffff' : '#ff4020', hot ? 'HEAT — COPS!' : 'HEAT');
     ctx.fillStyle = '#fff'; ctx.fillRect(m + 80 * u * HEAT_T / 100, H - 11 * u, 1, 7 * u);
-    txt(`${Math.round(player.v * 0.6)} km/h`, W - m, H - 22 * u, 10, '#fff', 'right');
-    txt(`GEAR ${AU ? AU.gear : 1}`, W - m, H - 10 * u, 7, '#aaa', 'right');
+    txt(SPEED_STR[Math.min(SPEED_STR.length - 1, Math.round(player.v * 0.6))], W - m, H - 22 * u, 10, '#fff', 'right');
+    txt(GEAR_STR[AU ? AU.gear : 1], W - m, H - 10 * u, 7, '#aaa', 'right');
     // Cops behind or off-screen: flashing arrows at the bottom edge
-    for (const c of cops) {
+    for (let i = 0; i < cops.length; i++) {
+      const c = cops[i];
       if (c.crashed || c.dead || c.leaving) continue;
       toCam(c.x, c.y, CP);
       const onScreen = CP.z > NEAR + 2 && Math.abs(CP.x * F / CP.z) < W / 2;
@@ -1097,12 +1254,14 @@ function drawHUD() {
       ctx.restore();
     }
   }
-  // perf
-  if (state !== 'done') {
-  txt(`${fps.toFixed(0)} fps  ${frameMs.toFixed(1)}ms  worst ${worstMs.toFixed(0)}ms  ${W}x${H}`, W / 2, H - 18 * u, 7, fps >= 28 ? '#7f7' : fps >= 22 ? '#ff7' : '#f77', 'center');
-  txt(`riders ${riders.filter(r => !r.dead).length}  traffic ${cars.length}  objs ${DRAW.length}`, W / 2, H - 9 * u, 6, '#999', 'center');
+  if (state === 'race' && msgT > 0) txt(msg === 'CRASH!' ? CRASH_STR[Math.min(40, Math.round(Math.max(0, player.crashed) * 10))] : msg, W / 2, H * 0.28, 14, msg === 'COPS!' ? '#ff5050' : '#fff', 'center');
+}
+function drawScreens() { // the perf lines (play only), Title, countdown, pause and results
+  const u = UI;
+  if (!BENCH && state !== 'done') {
+    txt(perfLine, W / 2, H - 18 * u, 7, fps >= 28 ? '#7f7' : fps >= 22 ? '#ff7' : '#f77', 'center');
+    txt(countLine, W / 2, H - 9 * u, 6, '#999', 'center');
   }
-
   if (state === 'title') {
     ctx.fillStyle = 'rgba(0,0,0,0.6)'; ctx.fillRect(0, 0, W, H);
     txt('BIKE RACE — PROTOTYPE', W / 2, H * 0.18, 18, '#ffe030', 'center');
@@ -1110,11 +1269,9 @@ function drawHUD() {
     txt('Z punch   X kick   P / Esc pause', W / 2, H * 0.40 + 13 * UI, 9, '#fff', 'center');
     txt('Hit riders → Heat → Cops.  Crash while chased = BUSTED.', W / 2, H * 0.40 + 30 * UI, 8, '#f99', 'center');
     txt('Press ENTER to race', W / 2, H * 0.75, 12, ((time * 2) | 0) % 2 ? '#fff' : '#aaa', 'center');
-    txt('URL params: ?w=400 &lite=1 &rivals=7 &traffic=16', W / 2, H - 14 * UI, 7, '#888', 'center');
+    txt('URL settings: ?w=400 &lite=1 &rivals=7 &traffic=16   bench: ?bench=1', W / 2, H - 14 * UI, 7, '#888', 'center');
   }
-  if (state === 'count') txt(String(Math.ceil(countT)), W / 2, H * 0.3, 32, '#ffe030', 'center');
-  if (state === 'race' && msg === 'CRASH!' && !player.crashed) msgT = 0;
-  if (state === 'race' && msgT > 0) txt(msg === 'CRASH!' ? `CRASH!  ${Math.max(0, player.crashed).toFixed(1)}` : msg, W / 2, H * 0.28, 14, msg === 'COPS!' ? '#ff5050' : '#fff', 'center');
+  if (state === 'count') txt(COUNT_STR[Math.max(0, Math.min(3, Math.ceil(countT)))], W / 2, H * 0.3, 32, '#ffe030', 'center');
   if (paused) { ctx.fillStyle = 'rgba(0,0,0,0.5)'; ctx.fillRect(0, 0, W, H); txt('PAUSED', W / 2, H * 0.4, 18, '#fff', 'center'); }
   if (state === 'done' && result) {
     ctx.fillStyle = 'rgba(0,0,0,0.7)'; ctx.fillRect(0, 0, W, H);
@@ -1134,17 +1291,23 @@ function ordinal(n) { return n + (n === 1 ? 'st' : n === 2 ? 'nd' : n === 3 ? 'r
 // ---------------------------------------------------------------- input
 const keys = {};
 addEventListener('keydown', ev => {
+  if (KEYTEST) return; // the key test has its own handlers
+  if (BENCH) { // the bench ignores game keys; a key press only wakes sound the browser held back
+    ev.preventDefault();
+    if (AC && AC.state === 'suspended') AC.resume().catch(() => {});
+    return;
+  }
   if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', ' '].includes(ev.key)) ev.preventDefault();
   keys[ev.key] = true;
   if (ev.repeat) return;
   const k = ev.key;
-  if (state === 'title' && k === 'Enter') { initAudio(); resetRace(); state = 'count'; countT = 3; }
+  if (state === 'title' && k === 'Enter') { initAudio(); startRace(); }
   else if (state === 'done') {
-    if (k === 'Enter') { resetRace(); state = 'count'; countT = 3; }
+    if (k === 'Enter') startRace();
     else if (k === 'Escape') { resetRace(); state = 'title'; }
   } else if (state === 'race' || state === 'count') {
     if (k === 'p' || k === 'P' || k === 'Escape') { paused = !paused; if (AC) paused ? AC.suspend() : AC.resume(); }
-    if (!paused && state === 'race') {
+    if (!paused && state === 'race' && !AUTO) {
       if (k === 'z' || k === 'Z') startAttack(player, 'punch');
       if (k === 'x' || k === 'X') startAttack(player, 'kick');
     }
@@ -1153,26 +1316,343 @@ addEventListener('keydown', ev => {
 addEventListener('keyup', ev => { keys[ev.key] = false; });
 addEventListener('blur', () => { for (const k in keys) keys[k] = false; });
 
-// ---------------------------------------------------------------- loop
-let last = performance.now(), fps = 0, frameMs = 0, worstMs = 0, fAcc = 0, fN = 0, fWorst = 0, workAcc = 0;
+// ---------------------------------------------------------------- the bench: script, recording and results
+const IFACE = window.__bench;
+IFACE.mode = MODE;
+const PHASES = ['start', 'mid', 'chase'];
+function phaseOf(t) { return t < DUR / 3 ? 0 : t < DUR * 0.8 ? 1 : 2; }
+const PROG = { t: 0, phase: 'start', race: 1, races: RACES }; // __bench.progress, updated in place
+let raceNo = 1, raceSteps = 0, chaseOn = false, benchRaceOver = false, stopped = false;
+let benchT0 = -1, raceT0 = -1, wasMeasuring = false, heapStart = null, wakeState = 'not asked';
+const RACE_LOG = [];
+
+function benchScript() { // after the start pack and the mid-race stretch, the Chase: Heat held at the top
+  if (raceTime < DUR * 0.8) return;
+  if (!chaseOn) { chaseOn = true; spawnChase(); }
+  heat = 100; lastFightT = time;
+}
+function spawnChase() { // 4 Cops alongside the Player at once, rather than one every 2 s from behind
+  for (let i = 0; i < 4; i++) {
+    const s = player.s - 30 - (i >> 1) * 30, lat = clamp(player.lat + (i & 1 ? 22 : -22) * (1 + (i >> 1) * 0.6), -ROAD_HALF + 8, ROAD_HALF - 8);
+    const c = makeRider('cop', '#f0f0f0', s, lat, COP_VMAX, 0, COP_LOOK);
+    c.v = player.v; c.idx = Math.round(s / STEP); track(c); cops.push(c);
+  }
+  rebuildRiders(); spawnCd = 2; msg = 'COPS!'; msgT = 1.5;
+}
+function onGo() { // play: measure the human's first Race, from GO to the end
+  if (BENCH || IFACE.startedAt !== null) return;
+  benchT0 = raceT0 = frameNow;
+  IFACE.startedAt = performance.timeOrigin + frameNow;
+  heapStart = heapNow(false);
+}
+function heapNow(collect) {
+  if (collect && typeof window.gc === 'function') window.gc(); // the runner provides gc() for the soak
+  return performance.memory ? performance.memory.usedJSHeapSize : null;
+}
+function sceneChecksum() { // where everyone is at the end of a Race: the same on every machine if the script ran the same
+  let h = 0;
+  for (const e of riders) h = (h * 31 + Math.round(e.x * 10) * 7 + Math.round(e.y * 10)) % 2147483647;
+  for (const c of cars) h = (h * 31 + Math.round(c.s * 10)) % 2147483647;
+  return h;
+}
+
+// The bench counts draw calls: a wrapper on each canvas method adds one to its counter, then calls
+// the real method. Counters: fill, stroke, drawImage, fillText, fillRect, path vertices (moveTo and
+// lineTo points, 4 per rect), arcs and ellipses, and objects drawn.
+const CNT = new Uint32Array(8);
+const CNT_NAMES = ['fill', 'stroke', 'drawImage', 'fillText', 'fillRect', 'pathVertices', 'arcs', 'objects'];
+function countCalls() {
+  const c = ctx;
+  const fill = c.fill.bind(c), stroke = c.stroke.bind(c), drawImage = c.drawImage.bind(c), fillText = c.fillText.bind(c), fillRect = c.fillRect.bind(c);
+  const moveTo = c.moveTo.bind(c), lineTo = c.lineTo.bind(c), rect = c.rect.bind(c), arc = c.arc.bind(c), ellipse = c.ellipse.bind(c);
+  c.fill = () => { CNT[0]++; fill(); };
+  c.stroke = () => { CNT[1]++; stroke(); };
+  c.drawImage = (i, x, y, w, h) => { CNT[2]++; drawImage(i, x, y, w, h); };
+  c.fillText = (s, x, y) => { CNT[3]++; fillText(s, x, y); };
+  c.fillRect = (x, y, w, h) => { CNT[4]++; fillRect(x, y, w, h); };
+  c.moveTo = (x, y) => { CNT[5]++; moveTo(x, y); };
+  c.lineTo = (x, y) => { CNT[5]++; lineTo(x, y); };
+  c.rect = (x, y, w, h) => { CNT[5] += 4; rect(x, y, w, h); };
+  c.arc = (x, y, r, a0, a1) => { CNT[6]++; arc(x, y, r, a0, a1); };
+  c.ellipse = (x, y, rx, ry, rot, a0, a1) => { CNT[6]++; ellipse(x, y, rx, ry, rot, a0, a1); };
+}
+
+// One entry per measured frame, in typed arrays made before the Race: the interval since the last
+// drawn frame, the time since the bench and the Race started, the script time, the phase, the Race
+// and the draw counts.
+let cap = 0, nRec = 0, IV, AT, RT, WK, PH, RC, CN;
+function grow() {
+  const c = cap ? cap * 2 : Math.ceil((BENCH ? RACES * (DUR + 30) : 400) * (FPS30 ? 32 : 64));
+  const g = (A, T, k) => { const N = new T(c * k); if (A) N.set(A); return N; };
+  IV = g(IV, Float32Array, 1); AT = g(AT, Float32Array, 1); RT = g(RT, Float32Array, 1); WK = g(WK, Float32Array, 1);
+  PH = g(PH, Uint8Array, 1); RC = g(RC, Uint8Array, 1); CN = g(CN, Uint32Array, 8);
+  cap = c;
+}
+// bytes allocated per frame: heap growth between samples 2 frames apart, leaving out spans with a GC
+let allocLast = -1, allocSince = 0, allocBytes = 0, allocFrames = 0, allocDrops = 0;
+function sampleAlloc() {
+  const m = performance.memory, frames = allocSince; allocSince = 0;
+  if (!m) return;
+  const h = m.usedJSHeapSize;
+  if (allocLast >= 0) { if (h >= allocLast) { allocBytes += h - allocLast; allocFrames += frames; } else allocDrops++; }
+  allocLast = h;
+}
+function record(now, real, work) {
+  const on = BENCH ? !LOOP && !IFACE.done : state === 'race' && !paused && IFACE.startedAt !== null && !IFACE.done;
+  if (!on) { wasMeasuring = false; return; }
+  if (raceT0 < 0) raceT0 = now;
+  if (!wasMeasuring) { wasMeasuring = true; return; } // the first frame of a stretch: no interval yet
+  if (nRec >= cap) grow();
+  const i = nRec++;
+  IV[i] = real; AT[i] = (now - benchT0) / 1000; RT[i] = (now - raceT0) / 1000; WK[i] = work;
+  PH[i] = BENCH ? phaseOf(raceTime) : 0; RC[i] = raceNo;
+  if (BENCH) { const o = i * 8; for (let k = 0; k < 8; k++) CN[o + k] = CNT[k]; }
+  if (++allocSince >= 2) sampleAlloc();
+}
+function benchStart(now) { // the first frame: the measured Races start
+  benchT0 = raceT0 = now;
+  IFACE.startedAt = performance.timeOrigin + now;
+  IFACE.progress = PROG;
+}
+function benchRaceEnd(now) {
+  benchRaceOver = false;
+  if (!LOOP) {
+    RACE_LOG.push({ race: raceNo, endedAt: performance.timeOrigin + now, simulatedS: +raceTime.toFixed(2),
+                    distance: Math.round(player.s - START_S), checksum: sceneChecksum(), heapBytes: heapNow(true) });
+    allocLast = -1; // gc() may have just run
+  }
+  if (LOOP || raceNo < RACES) { // the next Race, through the same Retry path a player takes
+    raceNo++; startRace();
+    raceT0 = -1; wasMeasuring = false; simLast = -1; // the reset and gc() aren't measured
+    return;
+  }
+  IFACE.endedAt = performance.timeOrigin + now;
+  PROG.phase = 'done';
+  stopped = true;
+  const res = buildResult();
+  IFACE.result = res; IFACE.done = true;
+  showPanel('Bench finished', 'What it measured, as JSON. Click the block to select all of it.', JSON.stringify(res, null, 1));
+}
+function finishPlay() { // play: the human's Race ended
+  if (IFACE.done || IFACE.startedAt === null) return;
+  IFACE.endedAt = performance.timeOrigin + frameNow;
+  const res = buildResult();
+  res.race = { busted: result.busted, place: result.pos, timeS: +result.time.toFixed(1) };
+  IFACE.result = res; IFACE.done = true;
+}
+
+// results: figures over the recorded frames that pick(i) selects
+function frameFigures(pick, T) {
+  const v = []; let over35 = 0, over100 = 0, late = 0, sum = 0, maxLate = 0;
+  for (let i = 0; i < nRec; i++) {
+    if (!pick(i)) continue;
+    const x = IV[i]; v.push(x); sum += x;
+    if (x > 35) over35++;
+    if (x > 100) { over100++; if (T[i] > 5) late++; }
+    if (T[i] > 5 && x > maxLate) maxLate = x;
+  }
+  const n = v.length;
+  if (!n) return { count: 0 };
+  v.sort((a, b) => a - b);
+  const q = p => +v[Math.min(n - 1, Math.floor(p * n))].toFixed(1);
+  return { count: n, meanMs: +(sum / n).toFixed(2), p50Ms: q(0.5), p95Ms: q(0.95), p99Ms: q(0.99), maxMs: +v[n - 1].toFixed(1),
+           maxAfter5sMs: +maxLate.toFixed(1), shareOver35: over35 / n, shareOver100: over100 / n, over100After5s: late };
+}
+function spread(vals) { // mean, p95 and max of a list of numbers
+  const n = vals.length; if (!n) return null;
+  vals.sort((a, b) => a - b);
+  let sum = 0; for (const x of vals) sum += x;
+  return { mean: +(sum / n).toFixed(2), p95: +vals[Math.min(n - 1, Math.floor(0.95 * n))].toFixed(2), max: +vals[n - 1].toFixed(2) };
+}
+function workFigures(pick) {
+  const v = []; for (let i = 0; i < nRec; i++) if (pick(i)) v.push(WK[i]);
+  const s = spread(v); if (!s) return null;
+  v.sort((a, b) => a - b);
+  return { p50: +v[Math.floor(v.length / 2)].toFixed(2), p95: s.p95, max: s.max, mean: s.mean };
+}
+function countFigures(pick) { // per frame, for each counter: { mean: {...}, p95: {...}, max: {...} }
+  const out = { mean: {}, p95: {}, max: {} };
+  for (let k = 0; k < 8; k++) {
+    const v = []; for (let i = 0; i < nRec; i++) if (pick(i)) v.push(CN[i * 8 + k]);
+    const s = spread(v); if (!s) return null;
+    out.mean[CNT_NAMES[k]] = +s.mean.toFixed(1); out.p95[CNT_NAMES[k]] = s.p95; out.max[CNT_NAMES[k]] = s.max;
+  }
+  return out;
+}
+function audioFigures() {
+  if (!AC) return { state: 'none', latencyHint: LATENCY };
+  const stats = AC.playoutStats || AC.playbackStats || null; // glitch counts, in recent Chromium only
+  let playout = null;
+  if (stats) {
+    try {
+      if (typeof stats.toJSON === 'function') playout = stats.toJSON();
+      else {
+        playout = {};
+        for (const k of ['fallbackFramesDuration', 'fallbackFramesEvents', 'totalFramesDuration', 'underrunDuration', 'underrunEvents',
+                         'totalDuration', 'averageLatency', 'minimumLatency', 'maximumLatency']) if (k in stats) playout[k] = stats[k];
+      }
+    } catch (e) { playout = { error: String(e) }; }
+  }
+  return { state: AC.state, latencyHint: LATENCY, sampleRate: AC.sampleRate, baseLatency: AC.baseLatency ?? null,
+           outputLatency: AC.outputLatency ?? null, playoutStats: playout, sfxStarted, maxSimultaneousSfx: sfxMax };
+}
+const RAF_HIST = new Uint32Array(400); // intervals between animation frames, in 0.25 ms bins
+function rafHz() { // the median rate requestAnimationFrame ran at: the display's refresh rate if the page kept up
+  let total = 0; for (let i = 0; i < RAF_HIST.length; i++) total += RAF_HIST[i];
+  let seen = 0;
+  for (let i = 0; i < RAF_HIST.length; i++) { seen += RAF_HIST[i]; if (total && seen * 2 >= total) return +(4000 / (i + 0.5)).toFixed(1); }
+  return null;
+}
+function buildResult() {
+  const all = () => true;
+  const res = {
+    schema: 1, page: 'race-feel bench v1', mode: MODE, query: location.search.slice(1), settings: SETTINGS,
+    startedAt: new Date(IFACE.startedAt).toISOString(), wallClockS: +((IFACE.endedAt - IFACE.startedAt) / 1000).toFixed(1),
+    sim: { hz: FIXED ? SIM_HZ : null, steps: simSteps, droppedS: +(simDroppedMs / 1000).toFixed(2) },
+    frames: frameFigures(all, AT),
+    phases: null,
+    scriptMs: workFigures(all),
+    drawCalls: BENCH ? countFigures(all) : null,
+    heap: null,
+    audio: audioFigures(),
+    env: {
+      userAgent: navigator.userAgent, platform: navigator.platform, cores: navigator.hardwareConcurrency || null,
+      deviceMemoryGB: navigator.deviceMemory || null, canvasW: W, canvasH: H, windowW: innerWidth, windowH: innerHeight,
+      screenW: screen.width, screenH: screen.height, dpr: devicePixelRatio,
+      navToFirstFrameMs: IFACE.readyAt ? Math.round(IFACE.readyAt - performance.timeOrigin) : null,
+      rafHz: rafHz(), wakeLock: wakeState, visibility: document.visibilityState,
+    },
+    races: RACE_LOG.map(r => Object.assign({}, r, { frames: frameFigures(i => RC[i] === r.race, RT) })),
+  };
+  if (BENCH) {
+    res.phases = {};
+    PHASES.forEach((name, p) => {
+      const pick = i => PH[i] === p, cf = countFigures(pick);
+      res.phases[name] = Object.assign(frameFigures(pick, AT), { scriptMs: workFigures(pick), drawCalls: cf && cf.mean });
+    });
+  }
+  const end = BENCH ? (RACE_LOG.length ? RACE_LOG[RACE_LOG.length - 1].heapBytes : null) : heapNow(false);
+  const readings = [heapStart, end, ...RACE_LOG.map(r => r.heapBytes)].filter(v => typeof v === 'number');
+  res.heap = {
+    startBytes: heapStart, endBytes: end, gcBeforeReading: typeof window.gc === 'function',
+    // without --enable-precise-memory-info Chromium rounds heap figures to 3 significant figures
+    looksBucketed: readings.length > 0 && readings.every(v => v % 100000 === 0),
+    allocBytesPerFrame: allocFrames ? Math.round(allocBytes / allocFrames) : null, spansWithGc: allocDrops,
+  };
+  return res;
+}
+function showPanel(title, note, body, isError) {
+  panel.textContent = '';
+  const h = document.createElement('h1'); h.textContent = title; panel.appendChild(h);
+  if (note) { const p = document.createElement('p'); p.textContent = note; panel.appendChild(p); }
+  if (body) { const pre = document.createElement('pre'); pre.textContent = body; if (isError) pre.className = 'err'; panel.appendChild(pre); }
+  panel.style.display = 'block';
+}
+function askWakeLock() { // keep the screen on through the bench
+  if (!navigator.wakeLock) { wakeState = 'unsupported'; return; }
+  navigator.wakeLock.request('screen').then(
+    lock => { wakeState = 'held'; lock.addEventListener('release', () => { wakeState = 'released'; }); },
+    err => { wakeState = 'refused: ' + ((err && err.name) || err); });
+}
+document.addEventListener('visibilitychange', () => { if (BENCH && document.visibilityState === 'visible' && wakeState !== 'held') askWakeLock(); });
+
+// ---------------------------------------------------------------- the key test (keys=1)
+function startKeyTest() {
+  cv.style.display = 'none';
+  const K = window.__keys = { held: [], seen: [] };
+  const held = new Map(); // code -> key
+  const name = key => key === ' ' ? 'space' : key;
+  function show() {
+    panel.textContent = '';
+    const h = document.createElement('h1'); h.textContent = 'Key test'; panel.appendChild(h);
+    const p = document.createElement('p'); p.textContent = 'Hold keys down together. Every key held shows below, as its code and the key it types.'; panel.appendChild(p);
+    const now = document.createElement('div'); now.className = 'big';
+    now.textContent = held.size ? [...held].map(([code, key]) => code + ' (' + name(key) + ')').join('  +  ') : 'No keys held';
+    panel.appendChild(now);
+    const seen = document.createElement('p');
+    seen.textContent = 'Held together so far: ' + (K.seen.length ? K.seen.join(',  ') : 'nothing yet');
+    panel.appendChild(seen);
+  }
+  function changed() {
+    K.held = [...held.keys()].sort();
+    if (K.held.length >= 2) { const c = K.held.join('+'); if (!K.seen.includes(c)) K.seen.push(c); }
+    show();
+  }
+  addEventListener('keydown', ev => { ev.preventDefault(); if (!held.has(ev.code)) { held.set(ev.code, ev.key); changed(); } });
+  addEventListener('keyup', ev => { ev.preventDefault(); held.delete(ev.code); changed(); });
+  addEventListener('blur', () => { held.clear(); changed(); });
+  panel.style.display = 'block'; show();
+  IFACE.readyAt = performance.timeOrigin + performance.now();
+}
+
+// ---------------------------------------------------------------- the frame loop
+let frameNow = 0, rafLast = -1, drawLast = -1, simLast = -1, acc = 0, simDroppedMs = 0, simSteps = 0;
+let fps = 0, frameMs = 0, worstMs = 0, fAcc = 0, fN = 0, fWorst = 0, workAcc = 0; // the perf line, in play
 function frame(now) {
-  const dt = Math.min(0.05, (now - last) / 1000); const real = now - last; last = now;
-  const t0 = performance.now();
-  if (!paused) { update(dt); updateAudio(dt); }
+  if (stopped) return;
+  requestAnimationFrame(frame);
+  try { tick(now); }
+  catch (err) {
+    stopped = true;
+    benchError((err && err.stack) || err);
+    showPanel('The page stopped', 'An error, which the bench reports as __bench.error:', IFACE.error, true);
+  }
+}
+function tick(now) {
+  if (rafLast >= 0) { const d = now - rafLast; if (d < 100) RAF_HIST[(d * 4) | 0]++; }
+  rafLast = now;
+  if (FPS30 && drawLast >= 0 && now - drawLast < 25) return; // fps=30: draw on every second display refresh
+  frameNow = now;
+  const t0 = performance.now(), real = drawLast >= 0 ? now - drawLast : 0;
+  if (BENCH && benchT0 < 0) benchStart(now);
+  if (paused) simLast = now;
+  else if (FIXED) {
+    if (simLast < 0) simLast = now;
+    acc += now - simLast; simLast = now;
+    let n = 0;
+    while (acc >= SIM_MS && n < MAX_STEPS && !benchRaceOver) { update(SIM_DT); acc -= SIM_MS; n++; }
+    if (acc >= SIM_MS && !benchRaceOver) { simDroppedMs += acc - acc % SIM_MS; acc %= SIM_MS; } // too slow to keep up: drop time, don't spiral
+    simSteps += n;
+    updateAudio(n * SIM_DT);
+  } else {
+    const dt = Math.min(0.05, real / 1000);
+    update(dt); updateAudio(dt);
+  }
+  if (BENCH) CNT.fill(0);
   render();
+  if (IFACE.readyAt === null) IFACE.readyAt = performance.timeOrigin + performance.now();
   const work = performance.now() - t0;
+  record(now, real, work);
+  if (BENCH) { PROG.t = Math.round(raceTime * 10) / 10; PROG.phase = PHASES[phaseOf(raceTime)]; PROG.race = raceNo; }
+  else perfMeter(real, work);
+  drawLast = now;
+  if (benchRaceOver) benchRaceEnd(now);
+}
+function perfMeter(real, work) {
   fAcc += real; fN++; fWorst = Math.max(fWorst, real); workAcc += work;
-  if (fAcc >= 500) { fps = fN * 1000 / fAcc; frameMs = workAcc / fN; worstMs = fWorst; fAcc = 0; fN = 0; fWorst = 0; workAcc = 0; }
+  if (fAcc < 500) return;
+  fps = fN * 1000 / fAcc; frameMs = workAcc / fN; worstMs = fWorst; fAcc = 0; fN = 0; fWorst = 0; workAcc = 0;
+  perfLine = fps.toFixed(0) + ' fps  ' + frameMs.toFixed(1) + 'ms  worst ' + worstMs.toFixed(0) + 'ms  ' + W + 'x' + H;
+  let alive = 0; for (const r of riders) if (!r.dead) alive++;
+  countLine = 'riders ' + alive + '  traffic ' + cars.length + '  objs ' + DN;
+}
+
+// ---------------------------------------------------------------- start
+if (KEYTEST) startKeyTest();
+else {
+  resetRace();
+  grow();
+  if (BENCH) { countCalls(); initAudio(); askWakeLock(); heapStart = heapNow(true); startRace(); }
+  else if (AUTOSTART) { initAudio(); startRace(); }
   requestAnimationFrame(frame);
 }
-resetRace();
-requestAnimationFrame(frame);
 
 // test hook (prototype only)
 window.__proto = {
   get state() { return state; }, get player() { return player; }, get heat() { return heat; }, get cops() { return cops; },
   get rivals() { return rivals; }, setHeat(h) { heat = h; lastFightT = time; },
   autopilot(lane) { const e = player; routePos(e.s + 45 + e.v * 0.35, lane, TMP); return clamp(angDiff(Math.atan2(TMP.y - e.y, TMP.x - e.x), e.a) * 2.6, -1, 1); }, get perf() { return { fps, frameMs, worstMs }; }, ROUTE_LEN, RN, BLD: BLD.length,
+  get raceTime() { return raceTime; }, get recorded() { return nRec; }, get objects() { return DN; }, sceneChecksum,
   routeSelfClearance() { // min distance between route samples more than 120 samples apart
     let best = 1e9; for (let i = 0; i < RN; i += 3) for (let j = i + 120; j < RN; j += 3) { const d = Math.hypot(RX[i] - RX[j], RY[i] - RY[j]); if (d < best) best = d; } return best;
   },

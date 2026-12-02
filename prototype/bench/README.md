@@ -6,7 +6,7 @@ There's one playbook per test of the race-feel prototype on the Raspberry Pi 3. 
 - You watch the Pi's screen and answer by voice.
 - At the end, the agent saves a results file you can give back to Claude.
 
-Together, the playbooks answer [Measure the prototype on the real Raspberry Pi 3](https://github.com/chethan123/HorseRiding/issues/4). They're ready once [Turn the prototype into a Pi benchmark](https://github.com/chethan123/HorseRiding/issues/14) has tagged the bench `bench-v1`.
+Together, the playbooks answer [Measure the prototype on the real Raspberry Pi 3](https://github.com/chethan123/HorseRiding/issues/4). The playbooks fetch the bench from the tag `bench-v1`, which [Turn the prototype into a Pi benchmark](https://github.com/chethan123/HorseRiding/issues/14) made.
 
 ## The playbooks
 
@@ -85,7 +85,7 @@ Each playbook spells out these rules for the agent.
 
 - [playbooks/](playbooks/): the twelve playbooks.
 - [playbook-rules.md](playbook-rules.md): the rules every playbook shares. Edit them here, then run `test/check-playbooks.py --fix` to copy them into each playbook.
-- [bench-interface.md](bench-interface.md): what the runner needs from the bench page.
+- [bench-interface.md](bench-interface.md): what the runner needs from the bench page, [../race-feel.html](../race-feel.html), and what the page reports.
 - [hrbench.py](hrbench.py): the runner. `pi-setup-check` installs it on the Pi as `~/hr-bench/hb`. Standard-library Python.
 - [test/](test/):
   - a stand-in bench page
