@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
 """hrbench: measure the race-feel prototype on a Raspberry Pi.
 
-Runs on the Pi. An agent calls it over SSH while following a playbook in this
-folder (see README.md), and the human watches the Pi's screen.
+Runs on the Pi. An agent calls it over SSH while following one of the
+playbooks in playbooks/ (see README.md), and the human watches the Pi's screen.
 
 It opens Chromium on the Pi's own desktop, talks to the page through the
 DevTools protocol over a pipe (nothing listens on the network), and samples
 the system while the page runs: CPU, memory, swap, temperature, clock and
-throttling. Results are saved under ~/hr-bench/results/.
+throttling. Raw results are saved under ~/hr-bench/results/.
+
+Start each test with `hb begin <test name>`: the runs and notes that follow
+are filed under it, and `hb report` writes the test's results file under
+~/hr-bench/reports/. `hb handback` puts every test's results in one file.
 
 Commands that open Chromium return at once. Follow them with `hb wait`, which
 returns within about a minute; call it again until the run ends.
@@ -29,15 +33,36 @@ import threading
 import time
 import urllib.parse
 
-RUNNER_VERSION = "1"
+RUNNER_VERSION = "2"
 HOME = os.path.expanduser("~")
 ROOT = os.path.abspath(os.environ.get("HRBENCH_HOME") or os.path.join(HOME, "hr-bench"))
 REPO = os.path.join(ROOT, "repo")
 RESULTS = os.path.join(ROOT, "results")
+REPORTS = os.path.join(ROOT, "reports")
+TEST_NOTES = os.path.join(ROOT, "tests")
 PROFILE = os.path.join(ROOT, "profile")
 STATE_FILE = os.path.join(ROOT, "state.json")
 LOCK_FILE = os.path.join(ROOT, "run.lock")
+SETUP_NOTES = os.path.join(ROOT, "setup-notes.json")
+PREFLIGHT_FILE = os.path.join(ROOT, "preflight.json")
 DEFAULT_PAGE = os.path.join(REPO, "prototype", "race-feel.html")
+
+# One playbook per test, in playbooks/<name>.md. `hb begin <name>` files the
+# runs and notes that follow under that test; `hb report` writes its results.
+TESTS = {
+    "pi-setup-check": ("Pi setup check", "the setup record in #4"),
+    "launch-time": ("Launch time", "#4 run 11"),
+    "detail-and-resolution": ("Detail and resolution sweep", "#4 runs 1 to 5"),
+    "gpu-acceleration": ("GPU acceleration check", "#4 run 6"),
+    "crowd-stress": ("Crowd stress test", "#4 run 7"),
+    "five-race-soak": ("Five-race soak", "#4 run 8"),
+    "sound-check": ("Sound check", "#4 run 9"),
+    "keyboard-combos": ("Keyboard combinations", "#4 run 10"),
+    "scenery-cost": ("Scenery cost", "#4, if time allows: features one at a time"),
+    "screen-720p": ("720p screen", "#4, if time allows: 1280×720 output"),
+    "low-end-mode": ("Low-end mode off", "#4, if time allows: --disable-low-end-device-mode"),
+    "play-it-yourself": ("Play it yourself", "an optional check of input lag, beyond #4"),
+}
 
 # The pass line agreed on issue #4. Raw numbers are always saved, so verdicts
 # can be worked out again if the pass line changes.
@@ -136,17 +161,34 @@ def run_dirs():
     return sorted(glob.glob(os.path.join(RESULTS, "*", "[0-9][0-9][0-9]-*")))
 
 
+def run_parts(path):
+    """(test, run name) from a run folder named NNN-<test>--<run>."""
+    base = os.path.basename(path)[4:]
+    test, sep, name = base.partition("--")
+    return (test, name) if sep else (None, base)
+
+
 def run_name(path):
-    return os.path.basename(path)[4:]
+    return run_parts(path)[1]
 
 
-def find_run(name=None):
+def find_run(name=None, test=None):
     dirs = run_dirs()
+    if test:
+        dirs = [d for d in dirs if run_parts(d)[0] == test]
     if name:
         dirs = [d for d in dirs if run_name(d) == name]
     if not dirs:
-        raise Fail(f"no run named {name}" if name else "no runs yet")
+        where = f" in the {test} test" if test else ""
+        raise Fail(f"no run named {name}{where}" if name else f"no runs yet{where}")
     return dirs[-1]
+
+
+def current_test(required=True):
+    test = load_state().get("currentTest")
+    if required and not test:
+        raise Fail("no test started: run hb begin <test name> first (the playbook gives the name)")
+    return test
 
 
 # --------------------------------------------------------------------------- the Pi
@@ -1322,7 +1364,7 @@ def best_config():
     commit = bench_ref()["commit"]
     best = load_state().get("best", {}).get(commit)
     if not best:
-        raise Fail("no best configuration yet: run playbook 03 first, then hb best --set <run>")
+        raise Fail("no best configuration yet: run the detail-and-resolution test first, which ends with hb best --set <run>")
     return best
 
 
@@ -1336,8 +1378,9 @@ def merge_query(*parts):
 
 def start(args, kind, until, query, **extra):
     os.makedirs(ROOT, exist_ok=True)
-    if not re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,48}$", args.name):
-        raise Fail("run names use letters, digits, dots, dashes and underscores")
+    test = current_test()
+    if not re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,40}$", args.name) or "--" in args.name:
+        raise Fail("run names use letters, digits, dots and single dashes or underscores")
     lock = active_run()
     if lock:
         raise Fail(f"a run is already going: {lock.get('name')}. Wait for it (hb wait) or stop it (hb stop)")
@@ -1346,19 +1389,19 @@ def start(args, kind, until, query, **extra):
         raise Fail("Chromium isn't installed on the Pi")
     page = os.path.abspath(args.page or DEFAULT_PAGE)
     if not os.path.exists(page):
-        raise Fail(f"no bench page at {page}: run playbook 01's install step")
+        raise Fail(f"no bench page at {page}: run the pi-setup-check playbook first")
     flags = list(dict.fromkeys(extra.pop("flags", None) or []))  # no duplicates, order kept
     for flag in flags:
         if not flag.startswith("--"):
             raise Fail(f"Chromium flags start with --, got {flag}")
-    spec = {"name": args.name, "kind": kind, "until": until, "query": query, "flags": flags,
+    spec = {"name": args.name, "test": test, "kind": kind, "until": until, "query": query, "flags": flags,
             "headless": bool(args.headless), "browser": browser, "page": page,
             "url": "file://" + urllib.parse.quote(page) + ("?" + query if query else ""),
             "cpuThrottle": args.cpu_throttle, "screenshot": bool(getattr(args, "screenshot", False))}
     spec.update(extra)
     sess = session_dir()
     seq = len(glob.glob(os.path.join(sess, "[0-9][0-9][0-9]-*"))) + 1
-    run_dir = os.path.join(sess, f"{seq:03d}-{args.name}")
+    run_dir = os.path.join(sess, f"{seq:03d}-{test}--{args.name}")
     os.makedirs(run_dir)
     write_json(os.path.join(run_dir, "spec.json"), spec)
     write_json(os.path.join(run_dir, "status.json"),
@@ -1368,7 +1411,7 @@ def start(args, kind, until, query, **extra):
                             stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
                             start_new_session=True, close_fds=True)
     write_json(LOCK_FILE, {"pid": proc.pid, "run": run_dir, "name": args.name, "t0": time.time()})
-    print(f"started: {args.name} ({kind}{', ' + query if query else ''}{' ' + ' '.join(flags) if flags else ''})")
+    print(f"started: {args.name} in the {test} test ({kind}{', ' + query if query else ''}{' ' + ' '.join(flags) if flags else ''})")
     if args.foreground:
         while True:
             code = wait_for(run_dir, 3600, None)
@@ -1474,7 +1517,10 @@ def wait_for(run_dir, max_s, expect, final_only=False):
 
 def cmd_wait(args):
     lock = active_run()
-    run_dir = find_run(args.run) if args.run else (lock["run"] if lock else find_run())
+    if args.run:
+        run_dir = find_run(args.run, test=current_test(False))
+    else:
+        run_dir = lock["run"] if lock else find_run()
     return wait_for(run_dir, args.max, args.expect)
 
 
@@ -1488,6 +1534,8 @@ def cmd_stop(args):
 
 
 def cmd_status(args):
+    test = current_test(False)
+    print(f"test: {test}: {TESTS[test][0]}" if test in TESTS else "test: none started")
     lock = active_run()
     if lock:
         st = read_json(os.path.join(lock["run"], "status.json"), {}) or {}
@@ -1504,23 +1552,67 @@ def cmd_status(args):
     return 0
 
 
+def cmd_begin(args):
+    if args.test not in TESTS:
+        raise Fail(f"no test named {args.test}. The tests are: {', '.join(TESTS)}")
+    state = load_state()
+    state["currentTest"] = args.test
+    save_state(state)
+    title, covers = TESTS[args.test]
+    print(f"test: {args.test}: {title} (covers {covers})")
+    print("runs and notes are filed under this test until the next hb begin")
+    earlier = [d for d in run_dirs() if run_parts(d)[0] == args.test]
+    if earlier:
+        print(f"earlier runs of this test: {len(earlier)}; hb report keeps the latest attempt of each run")
+    try:
+        best = best_config()
+        print(f"best configuration: {best['name']} ({best['query'] or 'defaults'})")
+    except Fail:
+        pass
+    return 0
+
+
+def test_notes_path(test):
+    return os.path.join(TEST_NOTES, f"{test}.json")
+
+
+def cmd_tests(args):
+    current = current_test(False)
+    for name, (title, covers) in TESTS.items():
+        runs = select_runs(name)
+        if runs:
+            last = max(r.get("timings", {}).get("finishedAt") or 0 for r in runs)
+            status = f"{len(runs)} run(s), last on {fmt_time(last)}"
+        elif read_json(test_notes_path(name), []) or (name == "pi-setup-check" and read_json(PREFLIGHT_FILE)):
+            status = "done, no runs"
+        else:
+            status = "not run yet"
+        print(f"{name}: {title} (covers {covers}): {status}{'   <- current' if name == current else ''}")
+    return 0
+
+
+def append_note(path, text):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    notes = read_json(path, []) or []
+    notes.append({"t": round(time.time()), "text": text})
+    write_json(path, notes)
+
+
 def cmd_note(args):
     text = " ".join(args.text).strip()
     if not text:
         raise Fail("nothing to note")
-    entry = {"t": round(time.time()), "text": text}
     if args.env:
-        path = os.path.join(session_dir(), "environment-notes.json")
-        notes = read_json(path, []) or []
-        notes.append(entry)
-        write_json(path, notes)
-        print(f"noted for this Pi setup: {text}")
+        append_note(SETUP_NOTES, text)
+        print(f"noted for the Pi's setup: {text}")
         return 0
-    run_dir = find_run(args.run)
-    path = os.path.join(run_dir, "notes.json")
-    notes = read_json(path, []) or []
-    notes.append(entry)
-    write_json(path, notes)
+    test = current_test()
+    if args.agent:
+        append_note(test_notes_path(test), text)
+        print(f"noted for the {test} test, from you: {text}")
+        return 0
+    run_dir = find_run(args.run, test=test)
+    append_note(os.path.join(run_dir, "notes.json"), text)
     print(f"noted on {run_name(run_dir)}: {text}")
     return 0
 
@@ -1529,29 +1621,30 @@ def cmd_best(args):
     state = load_state()
     commit = bench_ref()["commit"]
     if args.set:
-        rec = read_json(os.path.join(find_run(args.set), "run.json"))
+        rec = read_json(os.path.join(find_run(args.set, test=current_test(False)), "run.json"))
         if not rec or rec["kind"] != "bench":
             raise Fail(f"{args.set} isn't a finished bench run")
         query = merge_query(*[f"{k}={v}" for k, v in urllib.parse.parse_qsl(rec["spec"]["query"])
                               if k not in ("bench", "dur")])
-        state.setdefault("best", {})[commit] = {"name": rec["name"], "query": query,
-                                                "flags": rec["spec"].get("flags", []), "setAt": time.time()}
+        state.setdefault("best", {})[commit] = {"name": rec["name"], "test": rec["spec"].get("test"),
+                                                "query": query, "flags": rec["spec"].get("flags", []),
+                                                "setAt": time.time()}
         save_state(state)
-        print(f"best configuration: {rec['name']} ({query or 'defaults'}{' ' + ' '.join(rec['spec'].get('flags', [])) if rec['spec'].get('flags') else ''})")
-        return 0
     best = best_config()
-    print(f"best configuration: {best['name']} ({best['query'] or 'defaults'}{' ' + ' '.join(best['flags']) if best['flags'] else ''})")
+    flags = " " + " ".join(best["flags"]) if best["flags"] else ""
+    print(f"best configuration: {best['name']} ({best['query'] or 'defaults'}{flags})")
     return 0
 
 
-def select_runs(prefix):
+def select_runs(test):
+    """The latest attempt of each run in a test, for the installed bench version."""
     commit = bench_ref()["commit"]
     latest = {}
     for d in run_dirs():
+        if run_parts(d)[0] != test:
+            continue
         rec = read_json(os.path.join(d, "run.json"))
         if not rec or rec["kind"] == "warmup":
-            continue
-        if prefix and not rec["name"].startswith(prefix):
             continue
         if commit != "unknown" and (rec.get("environment") or {}).get("bench", {}).get("commit") not in (commit, "unknown"):
             continue
@@ -1562,96 +1655,212 @@ def select_runs(prefix):
 
 
 def cmd_results(args):
-    runs = select_runs(args.prefix)
+    test = args.test or current_test()
+    runs = select_runs(test)
     if not runs:
-        print("no runs yet")
+        print(f"no runs yet in the {test} test")
     for rec in runs:
-        v = "INVALID" if rec.get("invalid") else (rec.get("verdict") or rec["state"])
-        extra = f"{rec.get('onTimePct')}% on time" if rec.get("onTimePct") is not None else ""
-        if rec["kind"] == "launch":
-            extra = f"{rec.get('launch', {}).get('seconds')} s to the title screen"
-        if rec["kind"] == "keys":
-            extra = f"missing: {', '.join(rec.get('keys', {}).get('missing', [])) or 'none'}"
-        print(f"{rec['name']}: {v}  {extra}  ({rec['spec'].get('query') or 'defaults'}"
-              f"{' ' + ' '.join(rec['spec'].get('flags', [])) if rec['spec'].get('flags') else ''})"
-              f"{'  notes: ' + rec['_notes'][-1]['text'] if rec['_notes'] else ''}")
+        print(f"{rec['name']}: {summary_line(rec)}  ({settings_text(rec)})"
+              + (f"  notes: {rec['_notes'][-1]['text']}" if rec["_notes"] else ""))
     return 0
 
 
-def cmd_report(args):
-    runs = select_runs(args.prefix)
-    sess = session_dir()
-    env = (runs[0].get("environment") if runs else None) or environment(full=True)
-    env_notes = []
-    for path in sorted(glob.glob(os.path.join(RESULTS, "*", "environment-notes.json"))):
-        env_notes += read_json(path, []) or []
-    title = f"Playbook {args.prefix.rstrip('-')}" if args.prefix and args.prefix[:2].isdigit() else "Bench"
-    out = [f"### {title} results", ""]
-    out.append(f"- Pi: {env.get('model')}, {env.get('memTotalMB')} MB; {env.get('os')}; image {env.get('image')}; "
-               f"{env.get('userland')} userland; kernel {env.get('kernel')}")
-    out.append(f"- Chromium: {runs[0].get('browserVersion') if runs and runs[0].get('browserVersion') else ''} "
-               f"(package {env.get('browserPackage')}); desktop {env.get('session')}; display {env.get('display')}")
-    out.append(f"- Bench: {env.get('bench', {}).get('ref')} ({env.get('bench', {}).get('commit')}); runner {RUNNER_VERSION}")
-    for note in env_notes:
-        out.append(f"- Setup note: {note['text']}")
-    bench = [r for r in runs if r["kind"] in ("bench", "play")]
-    if bench:
-        out += ["", "| Run | Settings | Verdict | On time | p95 / p99 / max ms | Long | CPU avg / busiest core | Lowest free | Chromium | Swap io | Heap MB | Max temp | 2D canvas |",
-                "|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
-        def cell(value, unit=""):
-            return "–" if value is None else f"{value}{unit}"
+def fmt_time(t):
+    return time.strftime("%Y-%m-%d %H:%M", time.localtime(t)) if t else "?"
 
-        for r in bench:
-            f, s = frames_of(r.get("result")), r.get("system", {})
-            heap = (r.get("result") or {}).get("heap") or {}
-            v = r.get("verdict") or r["state"]
-            if r.get("invalid"):
-                v = "INVALID" + (f" (frames {r['frameVerdict']})" if r.get("frameVerdict") else "")
-            settings = (r["spec"].get("query") or "").replace("bench=1&", "").replace("bench=1", "") or "defaults"
-            settings += "".join(" " + fl for fl in r["spec"].get("flags", []))
-            heap_text = "–"
-            if heap.get("startBytes") and heap.get("endBytes"):
-                heap_text = f"{heap['startBytes'] / 1048576:.1f} → {heap['endBytes'] / 1048576:.1f}"
-            out.append("| " + " | ".join(str(x) for x in [
-                r["name"], f"`{settings}`", v, cell(r.get("onTimePct"), "%"),
-                f"{cell(f.get('p95Ms'))} / {cell(f.get('p99Ms'))} / {cell(f.get('maxMs'))}", cell(f.get("over100After5s")),
-                f"{cell(s.get('cpuAvgPct'), '%')} / {cell(s.get('coreMaxPct'), '%')}", cell(s.get("memAvailMinMB"), " MB"),
-                cell(s.get("chromiumPssMaxMB") or s.get("chromiumRssMaxMB"), " MB"),
-                f"{cell(s.get('swapInPages'))}/{cell(s.get('swapOutPages'))}", heap_text,
-                cell(s.get("tempMaxC"), " C"), cell(((r.get("gpu") or {}).get("featureStatus") or {}).get("2d_canvas"))]) + " |")
-    out.append("")
+
+def settings_text(rec):
+    query = (rec["spec"].get("query") or "").replace("bench=1&", "").replace("bench=1", "")
+    return (query or "defaults") + "".join(" " + f for f in rec["spec"].get("flags", []))
+
+
+def summary_line(rec):
+    kind, state = rec["kind"], rec["state"]
+    if state == "failed":
+        return f"failed: {rec.get('error')}"
+    if state == "stopped":
+        return "stopped before the end"
+    if kind == "launch":
+        launch = rec.get("launch", {})
+        cold = {True: "cold", False: "warm"}.get(launch.get("cold"), "cold or warm unknown")
+        text = f"{launch.get('seconds')} s to the Title screen ({cold} start)"
+    elif kind == "keys":
+        missing = rec.get("keys", {}).get("missing", [])
+        text = f"didn't register: {', '.join(missing)}" if missing else f"all {len(KEY_COMBOS)} combinations registered"
+    else:
+        text = f"{rec.get('verdict') or 'no verdict'}, {rec.get('onTimePct')}% of frames on time"
+        if rec.get("reasons"):
+            text += f" ({'; '.join(rec['reasons'])})"
+        if rec.get("heapGrowthPct") is not None:
+            text += f"; JS heap grew {rec['heapGrowthPct']}% from the first Race to the last"
+    if rec.get("invalid"):
+        text = f"INVALID ({'; '.join(rec['invalid'])}). Otherwise: {text}"
+    return text
+
+
+def short_verdict(rec):
+    if rec["state"] in ("failed", "stopped"):
+        return rec["state"]
+    if rec.get("invalid"):
+        return "INVALID"
+    if rec["kind"] == "launch":
+        return f"{rec.get('launch', {}).get('seconds')} s"
+    if rec["kind"] == "keys":
+        return f"{len(KEY_COMBOS) - len(rec.get('keys', {}).get('missing', []))}/{len(KEY_COMBOS)} keys"
+    return rec.get("verdict") or "-"
+
+
+def runs_table(runs):
+    def cell(value, unit=""):
+        return "–" if value is None else f"{value}{unit}"
+
+    rows = ["| Run | Settings | Verdict | On time | p95 / p99 / max ms | Long | CPU avg / busiest core | Lowest free | Chromium | Swap in/out | JS heap MB | Max temp | 2D canvas |",
+            "|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
     for r in runs:
-        out.append(f"**{r['name']}**: {r.get('say') or r['state']}")
-        for w in r.get("invalid", []):
-            out.append(f"- Doesn't count: {w}")
-        for w in r.get("warnings", []):
-            out.append(f"- Warning: {w}")
-        for n in r["_notes"]:
-            out.append(f"- Human: {n['text']}")
-        if r["kind"] == "keys":
-            out.append(f"- Missing combinations: {', '.join(r.get('keys', {}).get('missing', [])) or 'none'}")
-        out.append("")
-    out.append("<details><summary>Full results (JSON)</summary>")
-    out.append("")
-    budget = 50000
+        f, s = frames_of(r.get("result")), r.get("system", {})
+        heap = (r.get("result") or {}).get("heap") or {}
+        v = r.get("verdict") or r["state"]
+        if r.get("invalid"):
+            v = "INVALID" + (f" (frames {r['frameVerdict']})" if r.get("frameVerdict") else "")
+        heap_text = "–"
+        if heap.get("startBytes") and heap.get("endBytes"):
+            heap_text = f"{heap['startBytes'] / 1048576:.1f} → {heap['endBytes'] / 1048576:.1f}"
+        rows.append("| " + " | ".join(str(x) for x in [
+            r["name"], f"`{settings_text(r)}`", v, cell(r.get("onTimePct"), "%"),
+            f"{cell(f.get('p95Ms'))} / {cell(f.get('p99Ms'))} / {cell(f.get('maxMs'))}", cell(f.get("over100After5s")),
+            f"{cell(s.get('cpuAvgPct'), '%')} / {cell(s.get('coreMaxPct'), '%')}", cell(s.get("memAvailMinMB"), " MB"),
+            cell(s.get("chromiumPssMaxMB") or s.get("chromiumRssMaxMB"), " MB"),
+            f"{cell(s.get('swapInPages'))}/{cell(s.get('swapOutPages'))}", heap_text,
+            cell(s.get("tempMaxC"), " C"), cell(((r.get("gpu") or {}).get("featureStatus") or {}).get("2d_canvas"))]) + " |")
+    return rows
+
+
+def build_report(test, include_json=True):
+    """One test's results: everything needed to read them without the Pi."""
+    title, covers = TESTS.get(test, (test, ""))
+    runs = select_runs(test)
+    agent_notes = read_json(test_notes_path(test), []) or []
+    setup_notes = read_json(SETUP_NOTES, []) or []
+    pre = read_json(PREFLIGHT_FILE) or {}
+    env = (runs[0].get("environment") if runs else None) or pre.get("environment") or environment(full=True)
+    bench = env.get("bench") or {}
+    out = [f"[agent #4] **Pi test results: {title}** (`{test}`)", ""]
+    out.append(f"- Covers: {covers}")
+    starts = [r["timings"]["launchedAt"] for r in runs if r.get("timings", {}).get("launchedAt")]
+    ends = [r["timings"]["finishedAt"] for r in runs if r.get("timings", {}).get("finishedAt")]
+    if starts:
+        out.append(f"- When: {fmt_time(min(starts))} to {fmt_time(max(ends or starts))}, Pi time")
+    out.append(f"- Pi: {env.get('model')}, {env.get('memTotalMB')} MB; {env.get('os')}; image {env.get('image')};"
+               f" {env.get('userland')} userland; kernel {env.get('kernel')}")
+    version = next((r.get("browserVersion") for r in runs if r.get("browserVersion")), None)
+    out.append(f"- Chromium: {version or 'not started in this test'} (package {env.get('browserPackage')});"
+               f" desktop {env.get('session')}; display {env.get('display')}")
+    out.append(f"- Bench: {bench.get('ref')} ({bench.get('commit')}); runner {RUNNER_VERSION}")
+    try:
+        best = best_config()
+        out.append(f"- Best configuration: {best['name']} (`{best['query'] or 'defaults'}"
+                   f"{' ' + ' '.join(best['flags']) if best['flags'] else ''}`), chosen in {best.get('test') or 'detail-and-resolution'}")
+    except Fail:
+        pass
+    out.append(f"- Pass line from #4: PASS needs at least {PASS_LINE['pass_share']:.0%} of frames within {PASS_LINE['on_time_ms']} ms,"
+               f" none over {PASS_LINE['long_frame_ms']} ms after the first 5 s, and no swapping. MARGINAL from"
+               f" {PASS_LINE['marginal_share']:.0%}. The stress run needs {PASS_LINE['stress_share']:.0%}, and the soak allows"
+               f" {PASS_LINE['soak_heap_growth']:.0%} heap growth.")
+    out += ["", "#### Summary", ""]
+    out += [f"- **{r['name']}**: {summary_line(r)}" for r in runs] or ["- No runs in this test."]
+    bench_runs = [r for r in runs if r["kind"] in ("bench", "play")]
+    if bench_runs:
+        out += ["", "#### Runs", ""] + runs_table(bench_runs)
+        cpu = [f"- {r['name']}: " + ", ".join(f"{k} {v}%" for k, v in r.get("system", {}).get("chromiumCpuPctOfCore", {}).items() if v)
+               for r in bench_runs if r.get("system", {}).get("chromiumCpuPctOfCore")]
+        if cpu:
+            out += ["", "Chromium's CPU by process, as a share of one core:", ""] + cpu
+    human = [(r["name"], n) for r in runs for n in r["_notes"]]
+    if human:
+        out += ["", "#### What the human said", ""] + [f"- {name}: {n['text']}" for name, n in human]
+    if agent_notes:
+        out += ["", "#### What the agent noticed", ""] + [f"- {fmt_time(n['t'])}: {n['text']}" for n in agent_notes]
+    problems = []
     for r in runs:
-        slim = {k: r.get(k) for k in ("name", "kind", "state", "spec", "verdict", "frameVerdict", "reasons", "invalid",
-                                      "warnings", "onTimePct", "heapGrowthPct", "launch", "keys", "system", "gpu",
-                                      "browserVersion", "page", "result", "timings")}
-        slim["spec"] = {k: v for k, v in (slim["spec"] or {}).items() if k not in ("url", "browser", "page")}
-        text = json.dumps(slim, indent=1)
-        if len(text) > budget:
-            out.append(f"{r['name']}: too long for this comment; it's in {r['_dir']}/run.json on the Pi")
-            continue
-        budget -= len(text)
-        out += [f"`{r['name']}`", "```json", text, "```"]
-    out += ["", "</details>"]
-    text = "\n".join(out)
-    name = f"report-{(args.prefix or 'all').rstrip('-')}-{time.strftime('%H%M%S')}.md"
-    with open(os.path.join(sess, name), "w") as f:
+        problems += [f"- {r['name']} doesn't count: {w}" for w in r.get("invalid", [])]
+        problems += [f"- {r['name']}: {w}" for w in r.get("warnings", [])]
+        if r["state"] == "failed":
+            problems.append(f"- {r['name']} failed: {r.get('error')}")
+    if problems:
+        out += ["", "#### Problems and warnings", ""] + problems
+    out += ["", "#### The Pi's setup", ""]
+    out += [f"- {n['text']}" for n in setup_notes] or ["- No setup notes yet: run the pi-setup-check playbook."]
+    if pre:
+        out.append(f"- Last setup check, {fmt_time(pre.get('t'))}: ready {'yes' if pre.get('ready') else 'no'};"
+                   f" problems: {'; '.join(pre.get('problems', [])) or 'none'}; warnings: {'; '.join(pre.get('warnings', [])) or 'none'}")
+    if test == "pi-setup-check" and pre.get("environment"):
+        e, snap = pre["environment"], pre.get("snapshot", {})
+        out += [f"- Chromium origin: {e.get('browserOrigin')}; Flatpak copy: {e.get('flatpakChromium')}; Snap copy: {e.get('snapChromium')}",
+                f"- CPU clock up to {e.get('armMaxMHz')} MHz; GPU memory {e.get('gpuMem')}; CMA {e.get('cmaTotalMB')} MB; zram {e.get('zram')}",
+                f"- Keyboards: {', '.join(e.get('keyboards') or []) or 'none found'}",
+                "- Audio outputs: " + (", ".join(f"{a['id']} {a['name']}{' (default)' if a['default'] else ''}" for a in e.get("audioSinks") or []) or "unknown"),
+                f"- At the check: {snap.get('tempC')} C, {snap.get('memAvailMB')} MB free, {snap.get('swapUsedMB')} MB swap used,"
+                f" load {' '.join(snap.get('load', []))}; up {e.get('uptimeS', 0) // 60} min"]
+    if include_json and runs:
+        out += ["", "<details><summary>Raw results (JSON)</summary>", ""]
+        budget = 45000
+        for r in runs:
+            slim = {k: r.get(k) for k in ("name", "kind", "state", "spec", "verdict", "frameVerdict", "reasons", "invalid",
+                                          "warnings", "onTimePct", "heapGrowthPct", "launch", "keys", "system", "gpu",
+                                          "browserVersion", "page", "result", "timings")}
+            slim["spec"] = {k: v for k, v in (slim["spec"] or {}).items() if k not in ("url", "browser", "page")}
+            text = json.dumps(slim, indent=1)
+            if len(text) > budget:
+                out.append(f"{r['name']}: too long to include; it's in {r['_dir']}/run.json on the Pi")
+                continue
+            budget -= len(text)
+            out += [f"`{r['name']}`", "```json", text, "```"]
+        out += ["", "</details>"]
+    return "\n".join(out) + "\n"
+
+
+def save_report(name, text):
+    os.makedirs(REPORTS, exist_ok=True)
+    path = os.path.join(REPORTS, f"{time.strftime('%Y%m%d-%H%M')}-{name}.md")
+    with open(path, "w") as f:
         f.write(text)
-    print(text)
-    print(f"\n(saved on the Pi: {os.path.join(sess, name)})", file=sys.stderr)
+    return path
+
+
+def copy_hint(path):
+    rel = os.path.relpath(path, HOME) if path.startswith(HOME + os.sep) else path
+    return f"copy it with: mkdir -p hr-pi-results && scp <pi>:{rel} hr-pi-results/"
+
+
+def cmd_report(args):
+    test = args.test or current_test()
+    if test not in TESTS:
+        raise Fail(f"no test named {test}. The tests are: {', '.join(TESTS)}")
+    path = save_report(test, build_report(test, include_json=True))
+    print(build_report(test, include_json=False))
+    print(f"saved on the Pi, with the raw JSON: {path}")
+    print(copy_hint(path))
+    return 0
+
+
+def cmd_handback(args):
+    tests = [t for t in TESTS if select_runs(t) or read_json(test_notes_path(t), [])]
+    if "pi-setup-check" not in tests and (read_json(SETUP_NOTES, []) or read_json(PREFLIGHT_FILE)):
+        tests.insert(0, "pi-setup-check")
+    if not tests:
+        raise Fail("no results yet")
+    head = [f"# HorseRiding Pi results: every test so far ({time.strftime('%Y-%m-%d %H:%M')})", "",
+            "The latest attempt of each run, one section per test. Give this file to the planning agent.", ""]
+    for t in tests:
+        runs = select_runs(t)
+        head.append(f"- {TESTS[t][0]} (`{t}`): " + ("; ".join(f"{r['name']} {short_verdict(r)}" for r in runs) or "no runs"))
+    parts = list(head)
+    for t in tests:
+        parts += ["", "---", "", build_report(t, include_json=True)]
+    path = save_report("all-tests", "\n".join(parts))
+    print("\n".join(head))
+    print(f"saved on the Pi: {path}")
+    print(copy_hint(path))
     return 0
 
 
@@ -1676,7 +1885,7 @@ def cmd_preflight(args):
             problems.append(("the desktop belongs to another user", "SSH in as the user who is logged in to the desktop"))
     page = os.path.abspath(args.page or DEFAULT_PAGE)
     if not os.path.exists(page):
-        problems.append((f"no bench page at {page}", "run the install step in playbook 01"))
+        problems.append((f"no bench page at {page}", "run the pi-setup-check playbook, which installs it"))
     th = throttled()
     if th is not None and th & 0xF:
         problems.append((f"the Pi is {throttle_words(th & 0xF)}", "use the official power supply and let the Pi cool down"))
@@ -1692,7 +1901,7 @@ def cmd_preflight(args):
     if snap["swapUsedMB"] > 50:
         warnings.append(f"{snap['swapUsedMB']} MB already in swap: a restart gives cleaner numbers")
     if env["uptimeS"] > 7200:
-        warnings.append("not a fresh boot: fine, except for the cold launch (playbook 02)")
+        warnings.append("not a fresh boot: fine, except for the launch-time test, which needs one")
     if args.headless:
         warnings.append("headless: a dry run, not a measurement")
     print(f"Pi: {env.get('model')}, {env.get('memTotalMB')} MB memory")
@@ -1713,6 +1922,8 @@ def cmd_preflight(args):
     print(f"ready: {'no' if problems else 'yes'}")
     env["preflight"] = {"problems": [p for p, _ in problems], "warnings": warnings, "snapshot": snap}
     write_json(os.path.join(session_dir(), "environment.json"), env)
+    write_json(PREFLIGHT_FILE, {"t": time.time(), "ready": not problems, "problems": [p for p, _ in problems],
+                                "warnings": warnings, "snapshot": snap, "environment": env})
     return 1 if problems else 0
 
 
@@ -1803,7 +2014,7 @@ def build_parser():
 
     def chromium_opts(sp, name=True):
         if name:
-            sp.add_argument("name", help="run name, such as 03-lite-400")
+            sp.add_argument("name", help="run name, such as lite-400")
         sp.add_argument("--query", default="", help="extra page settings, such as 'lite=1&w=400'")
         sp.add_argument("--flag", action="append", help="extra Chromium flag; write it as --flag=--disable-gpu")
         sp.add_argument("--headless", action="store_true", help="dry run without a screen (not a measurement)")
@@ -1820,7 +2031,7 @@ def build_parser():
 
     sp = sub.add_parser("run", help="run the bench once (about 3 minutes per Race)")
     chromium_opts(sp)
-    sp.add_argument("--best", action="store_true", help="start from the best configuration (set in playbook 03)")
+    sp.add_argument("--best", action="store_true", help="start from the best configuration (chosen in the detail-and-resolution test)")
     sp.add_argument("--criterion", choices=["normal", "stress", "soak"], default="normal")
     sp.add_argument("--gc", action="store_true", help="let the page force garbage collection (for the soak)")
     sp.add_argument("--timeout", type=int)
@@ -1860,23 +2071,33 @@ def build_parser():
     sub.add_parser("stop", help="end the current run (closes only the runner's Chromium)").set_defaults(func=cmd_stop)
     sub.add_parser("status", help="what's running, and the Pi's temperature").set_defaults(func=cmd_status)
 
+    sp = sub.add_parser("begin", help="start a test: the runs and notes that follow are filed under it")
+    sp.add_argument("test", help="the test name at the top of the playbook, such as detail-and-resolution")
+    sp.set_defaults(func=cmd_begin)
+
+    sub.add_parser("tests", help="list the tests, and which have results").set_defaults(func=cmd_tests)
+
     sp = sub.add_parser("note", help="record what the human said about the latest run")
     sp.add_argument("text", nargs="+")
-    sp.add_argument("--run", help="a run name other than the latest")
-    sp.add_argument("--env", action="store_true", help="a note about the Pi's setup, not a run")
+    sp.add_argument("--run", help="a run in this test other than the latest")
+    kind = sp.add_mutually_exclusive_group()
+    kind.add_argument("--env", action="store_true", help="a note about the Pi's setup, not a run")
+    kind.add_argument("--agent", action="store_true", help="something you noticed, for this test as a whole")
     sp.set_defaults(func=cmd_note)
 
     sp = sub.add_parser("best", help="show the best configuration, or set it from a run")
     sp.add_argument("--set", metavar="RUN")
     sp.set_defaults(func=cmd_best)
 
-    sp = sub.add_parser("results", help="list runs and verdicts")
-    sp.add_argument("prefix", nargs="?", default="", help="only runs whose names start with this, such as 03-")
+    sp = sub.add_parser("results", help="list a test's runs and verdicts (default: the current test)")
+    sp.add_argument("test", nargs="?")
     sp.set_defaults(func=cmd_results)
 
-    sp = sub.add_parser("report", help="a Markdown report to post on issue #4")
-    sp.add_argument("prefix", nargs="?", default="", help="only runs whose names start with this, such as 03-")
+    sp = sub.add_parser("report", help="save a test's results file on the Pi and print it (default: the current test)")
+    sp.add_argument("test", nargs="?")
     sp.set_defaults(func=cmd_report)
+
+    sub.add_parser("handback", help="save one file with every test's results").set_defaults(func=cmd_handback)
 
     sp = sub.add_parser("audio", help="list or switch the default audio output")
     sp.add_argument("action", choices=["list", "hdmi", "jack", "set", "restore"])

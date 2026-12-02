@@ -23,7 +23,11 @@ hb() { python3 "$here/../hrbench.py" "$@"; }
 common=(--headless --browser "$browser" --page "$page")
 [ -n "$flags" ] && common+=("--flag=$flags")
 short=""
-[ $fake = 1 ] && short="dur=6&"   # the stand-in's Races last 6 s
+long=""
+if [ $fake = 1 ]; then
+  short="dur=6&"   # the stand-in's Races last 6 s
+  long="dur=60"
+fi
 check() {  # check <regex> <output>
   if ! grep -qE -- "$1" <<<"$2"; then
     echo "FAIL: expected /$1/ in:"
@@ -33,45 +37,51 @@ check() {  # check <regex> <output>
 }
 step() { echo "--- $*"; }
 
-step preflight
-out=$(hb preflight --headless --browser "$browser" --page "$page" || true)
-check 'ready: yes' "$out"
+step "no test started yet"
+check 'no test started' "$(hb run full "${common[@]}" || true)"
 
-step warmup
-out=$(hb warmup "${common[@]}" --force --minutes 0.2 --query "$short" --foreground)
-check 'Warm-up done' "$out"
+step "pi-setup-check: preflight and setup notes"
+check 'test: pi-setup-check' "$(hb begin pi-setup-check)"
+check 'ready: yes' "$(hb preflight --headless --browser "$browser" --page "$page" || true)"
+check 'noted for the Pi' "$(hb note --env "psu=dry run")"
+out=$(hb report)
+check "The Pi's setup" "$out"
+check 'psu=dry run' "$out"
 
-step "run (normal)"
-out=$(hb run d-full "${common[@]}" --query "$short" --foreground)
+step "detail-and-resolution: warmup, a run, notes, best"
+hb begin detail-and-resolution >/dev/null
+check 'Warm-up done' "$(hb warmup "${common[@]}" --force --minutes 0.2 --query "$short" --foreground)"
+out=$(hb run full "${common[@]}" --query "$short" --foreground)
 check 'frames: [0-9.]+% on time' "$out"
 check 'cpu: average' "$out"
 check 'GPU:' "$out"
+check 'noted on full' "$(hb note "smooth=smooth; wrong=no; picture=sharp")"
+check 'noted for the detail-and-resolution test' "$(hb note --agent "dry run: nothing to report")"
+check 'best configuration: full' "$(hb best --set full)"
 
-step "note and best"
-check 'noted on d-full' "$(hb note "smooth=smooth; wrong=no; picture=sharp")"
-check 'best configuration: d-full' "$(hb best --set d-full)"
+step "crowd-stress, from the best configuration"
+hb begin crowd-stress >/dev/null
+check 'frames:' "$(hb run stress "${common[@]}" --best --query "${short}rivals=15&traffic=40" --criterion stress --foreground)"
 
-step "stress, from the best configuration"
-out=$(hb run d-stress "${common[@]}" --best --query "${short}rivals=15&traffic=40" --criterion stress --foreground)
-check 'frames:' "$out"
+step "five-race-soak, two Races"
+hb begin five-race-soak >/dev/null
+check 'heap growth first to last Race' "$(hb run soak "${common[@]}" --best --query "${short}races=2" --criterion soak --gc --foreground)"
 
-step "soak, two Races"
-out=$(hb run d-soak "${common[@]}" --best --query "${short}races=2" --criterion soak --gc --foreground)
-check 'heap growth first to last Race' "$out"
+step "gpu-acceleration, with a Chromium flag"
+hb begin gpu-acceleration >/dev/null
+check 'gpu_compositing' "$(hb run best-nogpu "${common[@]}" --best --query "$short" --flag=--disable-gpu --foreground)"
 
-step "a run with a Chromium flag"
-out=$(hb run d-nogpu "${common[@]}" --query "$short" --flag=--disable-gpu --foreground)
-check 'gpu_compositing' "$out"
-
-step "launch, then stop"
-hb launch d-launch "${common[@]}" --allow-warm >/dev/null
+step "launch-time: launch, then stop"
+hb begin launch-time >/dev/null
+hb launch warm "${common[@]}" --allow-warm >/dev/null
 check 'title screen after' "$(hb wait --max 60)"
-check '^done: d-launch' "$(hb stop)"
+check '^done: warm' "$(hb stop)"
 
-step "key test"
+step "keyboard-combos"
+hb begin keyboard-combos >/dev/null
 keys_query=""
 [ $fake = 1 ] && keys_query="demo=1"
-hb keys d-keys "${common[@]}" --query "$keys_query" --seconds 30 >/dev/null
+hb keys combos "${common[@]}" --query "$keys_query" --seconds 30 >/dev/null
 if [ $fake = 1 ]; then
   check '^seen:' "$(hb wait --max 20 --expect ArrowUp+ArrowLeft+KeyZ)"
 else
@@ -79,21 +89,30 @@ else
 fi
 check 'missing:' "$(hb stop)"
 
-step "play, started without Enter"
-out=$(hb play d-play "${common[@]}" --best --query "${short}autostart=1" --foreground)
-check 'on time' "$out"
+step "play-it-yourself, started without Enter"
+hb begin play-it-yourself >/dev/null
+check 'on time' "$(hb play race "${common[@]}" --best --query "${short}autostart=1" --foreground)"
 
-step "stop a run part-way"
-long=""
-[ $fake = 1 ] && long="dur=60"
-hb run d-stop "${common[@]}" --query "$long" >/dev/null
+step "low-end-mode: stop a run part-way"
+hb begin low-end-mode >/dev/null
+hb run normal "${common[@]}" --query "$long" >/dev/null
 sleep 8
-check '^stopped: d-stop' "$(hb stop)"
+check '^stopped: normal' "$(hb stop)"
 
-step "results and report"
-check 'd-full' "$(hb results d-)"
-out=$(hb report d- 2>/dev/null)
-check '\| d-full \|' "$out"
-check 'Human: smooth=smooth' "$out"
+step "results, report, tests and handback"
+hb begin detail-and-resolution >/dev/null
+check '^full: ' "$(hb results)"
+out=$(hb report)
+check 'Pi test results: Detail and resolution sweep' "$out"
+check '\| full \|' "$out"
+check 'What the human said' "$out"
+check 'What the agent noticed' "$out"
+check 'copy it with: mkdir -p hr-pi-results && scp' "$out"
+ls "$HRBENCH_HOME"/reports/*-detail-and-resolution.md >/dev/null
+check 'Title screen' "$(hb report launch-time)"
+check 'detail-and-resolution: Detail and resolution sweep .*run' "$(hb tests)"
+out=$(hb handback)
+check 'every test so far' "$out"
+check 'all-tests.md' "$out"
 
 echo "dry run passed; results in $HRBENCH_HOME"
